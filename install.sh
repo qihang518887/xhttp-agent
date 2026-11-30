@@ -1850,19 +1850,6 @@ dns:
     - 223.5.5.5
     - 119.29.29.29
   direct-nameserver-follow-policy: false
-sniffer:
-  enable: true
-  force-dns-mapping: true
-  parse-pure-ip: true
-  override-destination: true
-  sniff:
-    HTTP:
-      ports: [80, 8080-8880]
-      override-destination: true
-    TLS:
-      ports: [443, 8443]
-    QUIC:
-      ports: [443, 8443]
 rule-providers:
   ai-all:
     type: http
