@@ -1871,9 +1871,16 @@ proxy-groups:
   - name: AI
     type: select
     include-all-proxies: true
+    proxies:
+      - 海外
+  - name: TikTok
+    type: select
+    include-all-proxies: true
+    proxies:
+      - 海外
 rules:
-  - DOMAIN-KEYWORD,google,Google
   - GEOSITE,google,Google
+  - GEOSITE,tiktok,TikTok
   - RULE-SET,ai-all,AI
   - GEOSITE,cn,DIRECT
   - GEOIP,CN,DIRECT,no-resolve
