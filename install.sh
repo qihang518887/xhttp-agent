@@ -1851,7 +1851,6 @@ dns:
   direct-nameserver:
     - 223.5.5.5
     - 119.29.29.29
-  direct-nameserver-follow-policy: false
 rule-providers:
   ai-all:
     type: http
