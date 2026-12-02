@@ -1825,6 +1825,8 @@ subscribe() (
     fi
     cat >>"${clashFile}" <<'EOF'
 mode: rule
+geox-url:
+  geosite: "https://cdn.jsdelivr.net/gh/Loyalsoldier/v2ray-rules-dat@release/geosite.dat"
 dns:
   enable: true
   respect-rules: true
@@ -1871,6 +1873,7 @@ proxy-groups:
     include-all-proxies: true
 rules:
   - DOMAIN-KEYWORD,google,Google
+  - GEOSITE,google,Google
   - RULE-SET,ai-all,AI
   - GEOSITE,cn,DIRECT
   - GEOIP,CN,DIRECT,no-resolve
