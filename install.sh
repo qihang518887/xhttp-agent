@@ -1852,11 +1852,17 @@ dns:
     - 223.5.5.5
     - 119.29.29.29
 rule-providers:
-  ai-all:
+  ai-cn:
     type: http
     behavior: classical
-    url: https://cdn.jsdelivr.net/gh/VPSDance/ai-proxy-rules@main/rules/clash/all.yaml
-    path: ./ruleset/ai-all.yaml
+    url: https://cdn.jsdelivr.net/gh/VPSDance/ai-proxy-rules@main/rules/clash/cn.yaml
+    path: ./ruleset/ai-cn.yaml
+    interval: 86400
+  ai-global:
+    type: http
+    behavior: classical
+    url: https://cdn.jsdelivr.net/gh/VPSDance/ai-proxy-rules@main/rules/clash/global.yaml
+    path: ./ruleset/ai-global.yaml
     interval: 86400
 proxy-groups:
   - name: 海外
@@ -1880,7 +1886,8 @@ proxy-groups:
 rules:
   - GEOSITE,google,Google
   - GEOSITE,tiktok,TikTok
-  - RULE-SET,ai-all,AI
+  - RULE-SET,ai-cn,DIRECT
+  - RULE-SET,ai-global,AI
   - GEOSITE,cn,DIRECT
   - GEOIP,CN,DIRECT,no-resolve
   - MATCH,海外
