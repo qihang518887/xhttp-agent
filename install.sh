@@ -1826,7 +1826,7 @@ subscribe() (
     cat >>"${clashFile}" <<'EOF'
 mode: rule
 geox-url:
-  geosite: "https://cdn.jsdelivr.net/gh/Loyalsoldier/v2ray-rules-dat@release/geosite.dat"
+  geosite: "https://testingcf.jsdelivr.net/gh/MetaCubeX/meta-rules-dat@release/geosite.dat"
 dns:
   enable: true
   respect-rules: true
