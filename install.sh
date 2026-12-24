@@ -584,17 +584,42 @@ bootStartup() {
     fi
 }
 
+# 订阅服务定义文件路径
+subscribeServiceFile() {
+    if [[ "${release}" == "alpine" ]]; then
+        printf '%s\n' /etc/init.d/xhttp-subscribe
+    else
+        printf '%s\n' /etc/systemd/system/xhttp-subscribe.service
+    fi
+}
+
+# 订阅端口以服务定义里的 -accept 为唯一持久化来源，缺失时回退默认 8443
+readSubscribePort() {
+    local serviceFile port
+    serviceFile=$(subscribeServiceFile)
+    port=
+    if [[ -f "${serviceFile}" ]]; then
+        port=$(sed -n 's/.*-accept[[:space:]]\([0-9][0-9]*\).*/\1/p' "${serviceFile}" | head -n 1)
+    fi
+    if isNumber "${port}" && (( 10#${port} > 0 && 10#${port} <= 65535 )); then
+        printf '%s\n' "${port}"
+    else
+        printf '%s\n' 8443
+    fi
+}
+
 installSubscriptionHTTPService() {
-    local opensslPath
+    local opensslPath subscribePort
     opensslPath=$(command -v openssl) || return 1
-    allowPort 8443
+    subscribePort=${1:-$(readSubscribePort)}
+    allowPort "${subscribePort}"
     if [[ "${release}" == "alpine" ]]; then
         cat <<EOF >/etc/init.d/xhttp-subscribe
 #!/sbin/openrc-run
 
 description="Mihomo YAML HTTPS subscription"
 command="${opensslPath}"
-command_args="s_server -accept 8443 -cert /etc/v2ray-agent/tls/${currentHost}.crt -key /etc/v2ray-agent/tls/${currentHost}.key -WWW -quiet"
+command_args="s_server -accept ${subscribePort} -cert /etc/v2ray-agent/tls/${currentHost}.crt -key /etc/v2ray-agent/tls/${currentHost}.key -WWW -quiet"
 command_background=true
 directory="/etc/v2ray-agent/subscribe/http"
 pidfile="/run/xhttp-subscribe.pid"
@@ -610,7 +635,7 @@ After=network.target
 [Service]
 Type=simple
 WorkingDirectory=/etc/v2ray-agent/subscribe/http
-ExecStart=${opensslPath} s_server -accept 8443 -cert /etc/v2ray-agent/tls/${currentHost}.crt -key /etc/v2ray-agent/tls/${currentHost}.key -WWW -quiet
+ExecStart=${opensslPath} s_server -accept ${subscribePort} -cert /etc/v2ray-agent/tls/${currentHost}.crt -key /etc/v2ray-agent/tls/${currentHost}.key -WWW -quiet
 Restart=on-failure
 RestartSec=2
 NoNewPrivileges=true
@@ -1730,7 +1755,7 @@ showSubscription() {
     echoContent skyBlue "\nMihomo HTTPS 订阅"
     echoContent gray "本地文件：/etc/v2ray-agent/subscribe/http/s/clashMeta/${subMd5}"
     echoContent gray "订阅链接（请妥善保管，链接本身即访问凭证）："
-    echoContent brightGreen "https://${currentHost}:8443/s/clashMeta/${subMd5}"
+    echoContent brightGreen "https://${currentHost}:$(readSubscribePort)/s/clashMeta/${subMd5}"
 }
 
 unInstallSubscribe() {
@@ -1766,7 +1791,7 @@ addSubscribeMenu() {
 }
 # 添加其他机器订阅
 addOtherSubscribe() {
-    echoContent skyBlue "示例：https://1.2.3.4:8443/s/clashMeta/abc123\n"
+    echoContent skyBlue "示例：https://1.2.3.4:$(readSubscribePort)/s/clashMeta/abc123\n"
     read -r -p "请输入远端订阅地址:" remoteUrl
     if [[ -z "${remoteUrl}" ]]; then
         echoContent red " ---> 不可为空"
@@ -1780,6 +1805,73 @@ addOtherSubscribe() {
         echo "${remoteUrl}" >>/etc/v2ray-agent/subscribe_remote/remoteSubscribeUrl
         subscribe
     fi
+}
+
+# 修改订阅服务监听端口（复用服务定义作为唯一持久化来源）
+changeSubscribePort() {
+    if [[ -z "${configPath}" ]]; then
+        echoContent red " ---> 未安装"
+        return 1
+    fi
+    local currentPort newPort
+    currentPort=$(readSubscribePort)
+    echoContent skyBlue "\n===================== 修改订阅端口 ======================="
+    echoContent yellow "当前端口：${currentPort}"
+    read -r -p "请输入新端口[1-65535，回车取消]:" newPort
+    if [[ -z "${newPort}" ]]; then
+        echoContent green " ---> 已取消"
+        return 0
+    fi
+    if ! isNumber "${newPort}"; then
+        echoContent red " ---> 端口必须为数字"
+        return 1
+    fi
+    newPort=$((10#${newPort}))
+    if (( newPort < 1 || newPort > 65535 )); then
+        echoContent red " ---> 端口范围应为 1-65535"
+        return 1
+    fi
+    if (( newPort == currentPort )); then
+        echoContent green " ---> 端口未变化"
+        return 0
+    fi
+    readInstallProtocolType
+    if [[ "${newPort}" == "${xrayVLESSXHTTPTLSPort}" ]]; then
+        echoContent red " ---> 该端口与 Xray 端口 ${xrayVLESSXHTTPTLSPort} 冲突"
+        return 1
+    fi
+    checkPort "${newPort}" transaction || return 1
+    if ! installSubscriptionHTTPService "${newPort}" || ! handleSubscriptionHTTPS restart; then
+        echoContent red " ---> 订阅服务启动失败，回滚端口至 ${currentPort}"
+        installSubscriptionHTTPService "${currentPort}" >/dev/null 2>&1
+        handleSubscriptionHTTPS restart
+        return 1
+    fi
+    echoContent green " ---> 订阅端口已修改为 ${newPort}"
+    echoContent yellow " ---> 请通过[2.订阅 → 2.1查看订阅]获取新的订阅链接"
+    return 0
+}
+
+# 订阅二级菜单
+subscribeMenu() {
+    echoContent red "\n=============================================================="
+    echoContent yellow "2.订阅"
+    echoContent yellow "2.1查看订阅"
+    echoContent yellow "2.2添加其他订阅"
+    echoContent yellow "2.3修改端口（当前端口：$(readSubscribePort)）"
+    echoContent red "=============================================================="
+    read -r -p "请选择:" selectSubscribeType
+    case ${selectSubscribeType} in
+    2.1)
+        showSubscription
+        ;;
+    2.2)
+        addSubscribeMenu
+        ;;
+    2.3)
+        changeSubscribePort
+        ;;
+    esac
 }
 
 # 订阅
@@ -1894,17 +1986,20 @@ EOF
     fi
     mv -f "${subscribePublishPath}" "${publishedDir}" || return 1
     installSubscriptionHTTPService || echoContent red " ---> HTTPS订阅服务安装失败，订阅文件已生成"
-    handleSubscriptionHTTPS restart || echoContent red " ---> HTTPS订阅服务未启动，请检查8443端口"
+    handleSubscriptionHTTPS restart || echoContent red " ---> HTTPS订阅服务未启动，请检查$(readSubscribePort)端口"
 )
 
-# 更新远程订阅
+# 更新远程订阅：任一远端拉取失败即返回错误，由 subscribe 中止发布
 updateRemoteSubscribe() {
     local publishPath=$1
     local remoteCache="${publishPath}/.remote"
     mkdir -p "${remoteCache}" || return 1
     while read -r remoteUrl; do
         local remoteContent clashMetaProxies default
-        remoteContent=$(curl -s "${remoteUrl}")
+        if ! remoteContent=$(curl -fsSL "${remoteUrl}"); then
+            echoContent red " ---> 远端订阅拉取失败: ${remoteUrl}"
+            return 1
+        fi
 
         if [[ "${remoteUrl}" == */s/clashMeta/* ]]; then
             clashMetaProxies=$(printf '%s\n' "${remoteContent}" | awk '
@@ -1916,7 +2011,8 @@ updateRemoteSubscribe() {
                 printf '%s\n' "${clashMetaProxies}" >>"${remoteCache}/clashMeta" || return 1
                 echoContent green " ---> clashMeta订阅 ${remoteUrl} 更新成功"
             else
-                echoContent red " ---> clashMeta订阅 ${remoteUrl} 不存在"
+                echoContent red " ---> clashMeta订阅 ${remoteUrl} 无可用节点"
+                return 1
             fi
         elif [[ "${remoteUrl}" == */s/default/* ]]; then
             default=$(printf '%s\n' "${remoteContent}" | base64 -d 2>/dev/null)
@@ -1924,10 +2020,12 @@ updateRemoteSubscribe() {
                 printf '%s\n' "${default}" >>"${remoteCache}/default" || return 1
                 echoContent green " ---> VLESS订阅 ${remoteUrl} 更新成功"
             else
-                echoContent red " ---> VLESS订阅 ${remoteUrl} 不存在"
+                echoContent red " ---> VLESS订阅 ${remoteUrl} 无可用节点"
+                return 1
             fi
         else
-            echoContent red " ---> 订阅 ${remoteUrl} 不存在"
+            echoContent red " ---> 订阅 ${remoteUrl} 路径不受支持"
+            return 1
         fi
     done < <(grep -v '^$' <"/etc/v2ray-agent/subscribe_remote/remoteSubscribeUrl")
 }
@@ -2002,14 +2100,13 @@ menu() {
     echoContent green "描述：Xray VLESS + XHTTP + TLS\c"
     showInstallStatus
     checkWgetShowProgress
-    echoContent red "=============================================================="
+    echoContent red "\n=============================================================="
     echoContent yellow "1.安装"
-    echoContent yellow "2.查看订阅"
-    echoContent yellow "3.整合其他订阅"
-    echoContent yellow "4.证书管理"
-    echoContent yellow "5.core管理"
-    echoContent yellow "6.更新脚本"
-    echoContent yellow "7.卸载脚本"
+    echoContent yellow "2.订阅"
+    echoContent yellow "3.证书管理"
+    echoContent yellow "4.core管理"
+    echoContent yellow "5.更新脚本"
+    echoContent yellow "6.卸载脚本"
     echoContent red "=============================================================="
     mkdirTools
     aliasInstall
@@ -2019,21 +2116,18 @@ menu() {
         customXrayInstall
         ;;
     2)
-        showSubscription
+        subscribeMenu
         ;;
     3)
-        addSubscribeMenu
-        ;;
-    4)
         renewalTLS 1
         ;;
-    5)
+    4)
         xrayVersionManageMenu 1
         ;;
-    6)
+    5)
         updateXHTTPAgent 1
         ;;
-    7)
+    6)
         unInstall 1
         ;;
     esac
