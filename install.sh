@@ -465,11 +465,12 @@ EOF
     fi
 }
 
-installSubscriptionHTTPService() {
+ensureSubscriptionService() {
     local serviceFile definition
     serviceFile=$(subscribeServiceFile)
     definition=$(subscriptionServiceDefinition "$1") || return 1
-    if [[ -f "${serviceFile}" && $(<"${serviceFile}") == "${definition}" ]]; then
+    if [[ -f "${serviceFile}" && $(<"${serviceFile}") == "${definition}" ]] &&
+        handleSubscriptionHTTPS status >/dev/null 2>&1; then
         if [[ "${release}" == alpine ]]; then
             [[ -x "${serviceFile}" && -L /etc/runlevels/default/xhttp-subscribe ]] && return 0
         elif systemctl is-enabled --quiet xhttp-subscribe.service; then
@@ -481,7 +482,7 @@ installSubscriptionHTTPService() {
     if [[ "${release}" == alpine ]]; then
         chmod 755 "${serviceFile}" || return 1
     fi
-    bootStartup "${serviceFile##*/}"
+    bootStartup "${serviceFile##*/}" && handleSubscriptionHTTPS restart
 }
 
 handleSubscriptionHTTPS() {
@@ -496,18 +497,22 @@ handleSubscriptionHTTPS() {
     fi
 }
 
-# 目录换入后必须重启，让 OpenSSL 从新工作目录读取文件。
-activateSubscription() {
+# 查看只验证已发布的文件，不改服务或远端列表。
+verifySubscription() {
     local port=$1 path="s/clashMeta/${subMd5}"
-    installSubscriptionHTTPService "${port}" || {
-        echoContent red " ---> HTTPS 订阅服务安装失败"
-        return 1
-    }
-    if ! handleSubscriptionHTTPS restart || ! curl -kfs --noproxy '*' --retry 2 --retry-connrefused --max-time 3 \
+    if ! curl -kfs --noproxy '*' --retry 2 --retry-connrefused --max-time 3 \
         "https://127.0.0.1:${port}/${path}" | cmp -s - "/etc/v2ray-agent/subscribe/http/${path}"; then
-        echoContent red " ---> HTTPS 订阅服务启动或文件校验失败，请检查 ${port} 端口和服务日志"
+        echoContent red " ---> HTTPS 订阅校验失败，请检查 ${port} 端口和服务日志"
         return 1
     fi
+}
+
+activateSubscription() {
+    ensureSubscriptionService "$1" || {
+        echoContent red " ---> HTTPS 订阅服务安装或启动失败"
+        return 1
+    }
+    verifySubscription "$1"
 }
 
 # 初始化TLS证书域名
@@ -1304,26 +1309,34 @@ customXrayInstall() {
     if [[ "${subscriptionPort}" != 8443 ]] && ! confirm "是否沿用订阅端口 ${subscriptionPort}（否则恢复 8443）？"; then
         subscriptionPort=8443
     fi
-    unInstallSubscribe || return 1
     installTools || return 1
     initTLSDomain || return 1
     installTLS || return 1
     randomPathFunction || return 1
 
-    # 安装Xray
-    handleXray stop || return 1
+    # 下载与校验核心时保留正在运行的服务，进入配置替换阶段再清理旧订阅。
     installXray || return 1
+    handleXray stop || return 1
+    unInstallSubscribe || return 1
     installXrayService || return 1
     initXrayConfig "${subscriptionPort}" || return 1
     handleXray start || return 1
     installCronTLS || return 1
     setupXHTTPSubscriptionAddresses || return 1
     readXrayConfig || return 1
-    showSubscription "${subscriptionPort}"
+    updateSubscription "${subscriptionPort}"
 }
 
-# 查看订阅：每次都从配置重建
 showSubscription() {
+    if [[ ! -s /etc/v2ray-agent/subscribe/http/s/clashMeta/${subMd5} ]]; then
+        updateSubscription
+        return $?
+    fi
+    verifySubscription "$(readSubscribePort)" || return 1
+    printSubscription
+}
+
+updateSubscription() {
     subscribe "$@" || return 1
     printSubscription
 }
@@ -1341,7 +1354,7 @@ unInstallSubscribe() {
     rm -rf /etc/v2ray-agent/subscribe
 }
 
-# 编辑候选列表；发布和校验均成功后才替换正式列表。
+# 新增先验证，移除先保存，避免多个失效地址相互阻塞。
 addSubscribeMenu() (
     local candidate action index url existing
     local urls=()
@@ -1390,7 +1403,15 @@ addSubscribeMenu() (
     candidate=$(mktemp "${remoteList}.XXXXXX") || return 1
     trap 'rm -f "${candidate}"' EXIT
     if (( ${#urls[@]} )); then printf '%s\n' "${urls[@]}" >"${candidate}" || return 1; fi
-    subscribe '' "${candidate}" || return 1
+    if [[ ${action} == 2 ]]; then
+        mv -f "${candidate}" "${remoteList}" || return 1
+        subscribe || {
+            echoContent yellow " ---> 地址已移除，但订阅未更新。可继续移除失效地址，或用 2.4 重试。"
+            return 1
+        }
+    else
+        subscribe '' "${candidate}" || return 1
+    fi
     echoContent green " ---> 远端订阅列表已更新"
 )
 
@@ -1421,9 +1442,9 @@ changeSubscribePort() {
     checkPort "${newPort}" || return 1
     if [[ ! -s /etc/v2ray-agent/subscribe/http/s/clashMeta/${subMd5} ]]; then
         # 首次发布没有可供旧端口校验的文件。拉取失败时不要触碰服务。
-        showSubscription "${newPort}" && return 0
+        updateSubscription "${newPort}" && return 0
         if [[ $(readSubscribePort) != "${currentPort}" ]]; then
-            installSubscriptionHTTPService "${currentPort}" && handleSubscriptionHTTPS restart ||
+            ensureSubscriptionService "${currentPort}" ||
                 echoContent red " ---> 原端口 ${currentPort} 恢复失败，请检查订阅服务"
         fi
         return 1
@@ -1449,14 +1470,16 @@ subscribeMenu() {
     echoContent red "\n=============================================================="
     echoContent yellow "2.订阅"
     echoContent yellow "2.1查看订阅"
-    echoContent yellow "2.2添加其他订阅"
+    echoContent yellow "2.2管理远端订阅"
     echoContent yellow "2.3修改端口（当前端口：$(readSubscribePort)）"
+    echoContent yellow "2.4更新订阅"
     echoContent red "=============================================================="
     read -r -p "请选择 [回车取消]:" selectSubscribeType || return 1
     case ${selectSubscribeType} in
     2.1) showSubscription ;;
     2.2) addSubscribeMenu ;;
     2.3) changeSubscribePort ;;
+    2.4) updateSubscription ;;
     '') return 0 ;;
     *) echoContent red " ---> 选择无效"; return 1 ;;
     esac
@@ -1467,29 +1490,31 @@ subscribe() (
     umask 022
     local publishedDir=/etc/v2ray-agent/subscribe
     local port=${1:-$(readSubscribePort)} list=${2:-${remoteList}}
-    local subscribePublishPath publishBackup status clashFile
+    local targetDir="${publishedDir}/http/s/clashMeta" work status clashFile target old
+    local replaced=false
     if [[ ${coreInstallType} != 1 || -z ${subMd5} ]]; then
         echoContent red " ---> 当前未安装可生成订阅的 Xray 服务"
         return 1
     fi
-    subscribePublishPath=$(mktemp -d "${publishedDir}.new.XXXXXX") || return 1
-    publishBackup="${subscribePublishPath}.previous"
+    mkdir -p "${targetDir}" || return 1
+    target="${targetDir}/${subMd5}"
+    work=$(mktemp -d "${publishedDir}/.publish.XXXXXX") || return 1
+    clashFile="${work}/new"
     trap '
         status=$?
-        if [[ ${status} -ne 0 && -d "${publishBackup}" ]]; then
-            if rm -rf "${publishedDir}" && mv "${publishBackup}" "${publishedDir}"; then
-                handleSubscriptionHTTPS restart || echoContent red " ---> 旧订阅目录已恢复，服务重启失败"
+        if [[ ${status} -ne 0 && ${replaced} == true ]]; then
+            if [[ -f ${work}/previous ]]; then
+                mv -f "${work}/previous" "${target}" || {
+                    echoContent red " ---> 恢复失败，备份保留在 ${work}/previous"
+                    exit 1
+                }
             else
-                echoContent red " ---> 恢复失败，备份保留在 ${publishBackup}"
+                rm -f "${target}"
             fi
-        elif [[ ${status} -eq 0 ]]; then
-            rm -rf "${publishBackup}"
         fi
-        rm -rf "${subscribePublishPath}"
+        rm -rf "${work}"
         exit "${status}"
     ' EXIT
-    mkdir -p "${subscribePublishPath}/http/s/clashMeta" || return 1
-    clashFile="${subscribePublishPath}/http/s/clashMeta/${subMd5}"
     printf 'proxies:\n' >"${clashFile}" || return 1
     writeLocalNodes >>"${clashFile}" || return 1
     if [[ -s ${list} ]]; then
@@ -1557,15 +1582,26 @@ rules:
   - GEOIP,CN,DIRECT,no-resolve
   - MATCH,海外
 EOF
-    chmod 755 "${subscribePublishPath}" || return 1
-    if [[ -d ${publishedDir} ]]; then
-        mv "${publishedDir}" "${publishBackup}" || return 1
+    # 保持 HTTP 工作目录不变；硬链接备份不会让线上文件短暂消失。
+    if [[ -f ${target} ]]; then
+        ln "${target}" "${work}/previous" || return 1
     fi
-    mv "${subscribePublishPath}" "${publishedDir}" || return 1
+    mv -f "${clashFile}" "${target}" || return 1
+    replaced=true
     activateSubscription "${port}" || return 1
     if [[ ${list} != "${remoteList}" ]]; then
         mv -f "${list}" "${remoteList}" || return 1
     fi
+    # 新文件和列表已生效；清理失败需告警，但不能再回滚新文件。
+    replaced=false
+    for old in "${targetDir}"/*; do
+        if [[ ${old} != "${target}" && ${old##*/} =~ ^[0-9a-f]{32}$ && -f ${old} ]]; then
+            rm -f "${old}" || {
+                echoContent red " ---> 新订阅已生效，但旧链接未能清理，请检查发布目录"
+                return 1
+            }
+        fi
+    done
 )
 
 updateRemoteSubscribe() {
