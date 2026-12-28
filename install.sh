@@ -66,18 +66,17 @@ checkCentosSELinux() {
         echoContent yellow "# 注意事项"
         echoContent yellow "检测到SELinux已开启，请手动关闭，教程如下"
         echoContent yellow "https://www.v2ray-agent.com/archives/1684115970026#centos-%E5%85%B3%E9%97%ADselinux"
-        exit 0
+        return 1
     fi
 }
 checkSystem() {
-    if [[ -n $(find /etc -name "redhat-release") ]] || grep </proc/version -q -i "centos"; then
+    if [[ -f /etc/redhat-release ]] || grep -qi centos /proc/version; then
         mkdir -p /etc/yum.repos.d
 
         release="centos"
         installType='yum -y install'
-        #        upgrade="yum update -y --skip-broken"
-        checkCentosSELinux
-    elif { [[ -f "/etc/issue" ]] && grep -qi "Alpine" /etc/issue; } || { [[ -f "/proc/version" ]] && grep -qi "Alpine" /proc/version; }; then
+        checkCentosSELinux || return 1
+    elif [[ -f /etc/alpine-release ]] || grep -qi alpine /etc/issue /proc/version 2>/dev/null; then
         release="alpine"
         installType='apk add'
         upgrade="apk update"
@@ -101,43 +100,24 @@ checkSystem() {
         echoContent red "\n本脚本不支持此系统，请将下方日志反馈给开发者\n"
         echoContent yellow "$(cat /etc/issue)"
         echoContent yellow "$(cat /proc/version)"
-        exit 0
+        return 1
     fi
 }
 
-# 检查CPU提供商
 checkCPUVendor() {
-    if [[ -n $(which uname) ]]; then
-        if [[ "$(uname)" == "Linux" ]]; then
-            case "$(uname -m)" in
-            'amd64' | 'x86_64')
-                xrayCoreCPUVendor="Xray-linux-64"
-                ;;
-            'armv8' | 'aarch64')
-                xrayCoreCPUVendor="Xray-linux-arm64-v8a"
-                ;;
-            *)
-                echo "  不支持此CPU架构--->"
-                exit 1
-                ;;
-            esac
-        fi
-    else
-        echoContent red "  无法识别此CPU架构，默认amd64、x86_64--->"
-        xrayCoreCPUVendor="Xray-linux-64"
-    fi
+    case $(uname -m) in
+    amd64|x86_64) xrayCoreCPUVendor=Xray-linux-64 ;;
+    armv8|aarch64) xrayCoreCPUVendor=Xray-linux-arm64-v8a ;;
+    *) echoContent red " ---> 不支持此 CPU 架构"; return 1 ;;
+    esac
 }
 
 # 初始化全局变量
 initVar() {
-    installType='yum -y install'
-    upgrade="yum -y update"
     echoType='echo -e'
     xrayCoreCPUVendor=""
     domain=
-    totalProgress=1
     coreInstallType=
-    ctlPath=
     currentInstallProtocolType=
     selectCustomInstallType=
     configPath=
@@ -148,20 +128,21 @@ initVar() {
     customPath=
     currentUUID=
     cronName=$1
-    installTLSCount=
-    prereleaseStatus=false
-    sslType=
-    cfAPIToken=
-    sslEmail=
     sslRenewalThresholdDays=7
-    dnsTLSDomain=
-    wgetShowProgressStatus=
     lastInstallationConfig=
-    xhttpDirectAddress=
-    xhttpPreferredCNAME=
-    nodeTag=
+    subMd5=
     xhttpH3Up=50
     inboundConfig=/etc/v2ray-agent/xray/conf/08_VLESS_XHTTP_inbounds.json
+    remoteList=/etc/v2ray-agent/subscribe_remote/remoteSubscribeUrl
+}
+
+confirm() {
+    local reply
+    read -r -p "$1 [y/N]:" reply && [[ "${reply}" == [yY] ]]
+}
+
+usePrevious() {
+    [[ -n "$2" ]] && { [[ -n "${lastInstallationConfig}" ]] || confirm "是否沿用上次的$1？"; }
 }
 
 isNumber() {
@@ -217,180 +198,90 @@ buildMihomoXHTTPTLSNode() {
 EOF
 }
 
-# 读取tls证书详情
-readAcmeTLS() {
-    local readAcmeDomain=
-    installedDNSAPIStatus=
-    if [[ -n "${currentHost}" ]]; then
-        readAcmeDomain="${currentHost}"
-    fi
-
-    if [[ -n "${domain}" ]]; then
-        readAcmeDomain="${domain}"
-    fi
-
-    dnsTLSDomain=$(echo "${readAcmeDomain}" | awk -F "." '{$1="";print $0}' | sed 's/^[[:space:]]*//' | sed 's/ /./g')
-    if [[ -s "$HOME/.acme.sh/${readAcmeDomain}_ecc/${readAcmeDomain}.key" && -s "$HOME/.acme.sh/${readAcmeDomain}_ecc/${readAcmeDomain}.cer" ]]; then
-        return 0
-    fi
-    if compgen -G "$HOME/.acme.sh/*${dnsTLSDomain}_ecc/*${dnsTLSDomain}.key" >/dev/null 2>&1 && compgen -G "$HOME/.acme.sh/*${dnsTLSDomain}_ecc/*${dnsTLSDomain}.cer" >/dev/null 2>&1; then
-        installedDNSAPIStatus=true
-    fi
-}
-
 # 检测安装方式
 readInstallType() {
     coreInstallType=
     configPath=
-
-    # 1.检测安装目录
-    if [[ -d "/etc/v2ray-agent" ]]; then
-        if [[ -f "/etc/v2ray-agent/xray/xray" ]]; then
-            if [[ -d "/etc/v2ray-agent/xray/conf" && -f "${inboundConfig}" ]]; then
-                # xray-core
-                configPath=/etc/v2ray-agent/xray/conf/
-                ctlPath=/etc/v2ray-agent/xray/xray
-                coreInstallType=1
-            fi
-        fi
+    if [[ -f /etc/v2ray-agent/xray/xray && -f "${inboundConfig}" ]]; then
+        configPath=/etc/v2ray-agent/xray/conf/
+        coreInstallType=1
     fi
 }
 
-# 读取协议类型
-readInstallProtocolType() {
-    currentInstallProtocolType=
-    xrayVLESSXHTTPTLSPort=
-
-    [[ -n "${configPath}" && -d "${configPath}" ]] || return 0
-
-    [[ -f "${inboundConfig}" ]] || return 0
-    currentInstallProtocolType=$(jq -r '[.inbounds[] | (.streamSettings.tlsSettings.alpn // ["h2"])[0]] | map(if . == "h3" then ",1," else ",2," end) | join("")' "${inboundConfig}")
-    xrayVLESSXHTTPTLSPort=$(jq -r '.inbounds[0].port' "${inboundConfig}")
-}
-
-# 检查防火墙
+# 只操作正在使用的防火墙；未启用时无需写规则。
 allowPort() {
-    local type=$2
-    if [[ -z "${type}" ]]; then
-        type=tcp
-    fi
-    # 如果防火墙启动状态则添加相应的开放端口
-    if command -v dpkg >/dev/null 2>&1 && dpkg -l | grep -q "^[[:space:]]*ii[[:space:]]\+ufw"; then
-        if ufw status | grep -q "Status: active"; then
-            if ! ufw status | grep -q "$1/${type}"; then
-                sudo ufw allow "$1/${type}"
-                checkUFWAllowPort "$1"
-            fi
-        fi
-    elif systemctl status firewalld 2>/dev/null | grep -q "active (running)"; then
-        local updateFirewalldStatus=
-        if ! firewall-cmd --list-ports --permanent | grep -qw "$1/${type}"; then
-            updateFirewalldStatus=true
-            local firewallPort=$1
-            if echo "${firewallPort}" | grep -q ":"; then
-                firewallPort=$(echo "${firewallPort}" | awk -F ":" '{print $1"-"$2}')
-            fi
-            firewall-cmd --zone=public --add-port="${firewallPort}/${type}" --permanent
-            checkFirewalldAllowPort "${firewallPort}"
-        fi
-
-        if echo "${updateFirewalldStatus}" | grep -q "true"; then
-            firewall-cmd --reload
-        fi
-    elif rc-update show 2>/dev/null | grep -q ufw; then
-        if ufw status | grep -q "Status: active"; then
-            if ! ufw status | grep -q "$1/${type}"; then
-                sudo ufw allow "$1/${type}"
-                checkUFWAllowPort "$1"
-            fi
-        fi
-    elif command -v dpkg >/dev/null 2>&1 && dpkg -l | grep -q "^[[:space:]]*ii[[:space:]]\+netfilter-persistent" && systemctl status netfilter-persistent 2>/dev/null | grep -q "active (exited)"; then
-        local updateFirewalldStatus=
-        if ! iptables -L | grep -q "$1/${type}(mack-a)"; then
-            updateFirewalldStatus=true
-            iptables -I INPUT -p "${type}" --dport "$1" -m comment --comment "allow $1/${type}(mack-a)" -j ACCEPT
-        fi
-
-        if echo "${updateFirewalldStatus}" | grep -q "true"; then
-            netfilter-persistent save
+    local port=$1 type=${2:-tcp} rule="$1/${2:-tcp}"
+    if command -v ufw >/dev/null && LC_ALL=C ufw status | grep -q '^Status: active'; then
+        ufw allow "${rule}" || return 1
+    elif command -v firewall-cmd >/dev/null && firewall-cmd --state >/dev/null 2>&1; then
+        firewall-cmd --zone=public --permanent --query-port="${rule}" >/dev/null ||
+            firewall-cmd --zone=public --permanent --add-port="${rule}" || return 1
+        firewall-cmd --zone=public --query-port="${rule}" >/dev/null ||
+            firewall-cmd --zone=public --add-port="${rule}" || return 1
+    elif command -v netfilter-persistent >/dev/null && systemctl is-active --quiet netfilter-persistent; then
+        local args=(-p "${type}" --dport "${port}" -m comment --comment "allow ${rule}(mack-a)" -j ACCEPT)
+        if ! iptables -C INPUT "${args[@]}" 2>/dev/null; then
+            iptables -I INPUT "${args[@]}" && netfilter-persistent save || return 1
         fi
     fi
 }
-# 获取公网IP
+
+# 仅 H3 直连地址缺失时查询；优先 IPv4。
 getPublicIP() {
-    local type=4
-    if [[ -n "$1" ]]; then
-        type=$1
-    fi
-    local currentIP=
-    currentIP=$(curl -s "-${type}" http://www.cloudflare.com/cdn-cgi/trace | grep "ip" | awk -F "[=]" '{print $2}')
-    if [[ -z "${currentIP}" && -z "$1" ]]; then
-        currentIP=$(curl -s "-6" http://www.cloudflare.com/cdn-cgi/trace | grep "ip" | awk -F "[=]" '{print $2}')
-    fi
-    echo "${currentIP}"
-}
-
-# 输出ufw端口开放状态
-checkUFWAllowPort() {
-    if ufw status | grep -q "$1"; then
-        echoContent green " ---> $1端口开放成功"
-    else
-        echoContent red " ---> $1端口开放失败"
-        exit 0
-    fi
-}
-
-# 输出firewall-cmd端口开放状态
-checkFirewalldAllowPort() {
-    if firewall-cmd --list-ports --permanent | grep -q "$1"; then
-        echoContent green " ---> $1端口开放成功"
-    else
-        echoContent red " ---> $1端口开放失败"
-        exit 0
-    fi
+    local family ip
+    for family in 4 6; do
+        ip=$(curl -fsS "-${family}" --max-time 8 https://www.cloudflare.com/cdn-cgi/trace | sed -n 's/^ip=//p')
+        if [[ -n "${ip}" ]]; then
+            printf '%s\n' "${ip}"
+            return 0
+        fi
+    done
+    return 1
 }
 
 # 读取上次安装的配置
 readLastInstallationConfig() {
-    if [[ -n "${configPath}" ]]; then
-        read -r -p "读取到上次安装的配置，是否使用 ？[y/n]:" lastInstallationConfigStatus
-        if [[ "${lastInstallationConfigStatus}" == "y" ]]; then
-            lastInstallationConfig=true
-            local previousH3Up
-            previousH3Up=$(jq -r '.inbounds[] | select(.streamSettings.tlsSettings.alpn[0] == "h3") | .streamSettings.finalmask.quicParams.brutalUp // empty' "${inboundConfig}")
-            if [[ -n "${previousH3Up}" ]]; then
-                xhttpH3Up=${previousH3Up% mbps}
-            else
-                xhttpH3Up=0
-            fi
-        fi
+    if [[ -n "${configPath}" ]] && confirm "是否沿用上次的安装配置？"; then
+        lastInstallationConfig=true
     fi
 }
-# 检查文件目录以及path路径
-readConfigHostPathUUID() {
-    currentPath=
-    currentUUID=
-    currentHost=
 
-    if [[ -f "${inboundConfig}" ]]; then
-        IFS=$'\t' read -r currentUUID currentHost xrayVLESSXHTTPTLSPort currentPath < <(
-            jq -r '[.inbounds[0].settings.clients[0].id // "", (.inbounds[0].streamSettings.tlsSettings.serverName // .inbounds[0].streamSettings.xhttpSettings.host // ""), .inbounds[0].port, .inbounds[0].streamSettings.xhttpSettings.path] | @tsv' "${inboundConfig}"
-        )
-        currentPath=$(echo "${currentPath}" | sed -E 's#^/##; s#xHTTP$##')
+# 仅在启动和重写入站配置后读取，菜单与订阅使用同一份值。
+readXrayConfig() {
+    local fields digest
+    fields=$(jq -er '
+        def h3: .streamSettings.tlsSettings.alpn[0] == "h3";
+        .inbounds as $all | $all[0] |
+        [.settings.clients[0].id, (.streamSettings.tlsSettings.serverName // .streamSettings.xhttpSettings.host),
+         .port, .streamSettings.xhttpSettings.path,
+         ($all | map(if h3 then "1" else "2" end) | join(",")),
+         ([$all[] | select(h3) | .streamSettings.finalmask.quicParams.brutalUp][0] // "0")] |
+        select(all(.[]; . != null and . != "")) | @tsv' "${inboundConfig}") || return 1
+    IFS=$'\t' read -r currentUUID currentHost xrayVLESSXHTTPTLSPort currentPath currentInstallProtocolType xhttpH3Up <<<"${fields}"
+    currentPath=${currentPath#/}
+    currentPath=${currentPath%xHTTP}
+    currentInstallProtocolType=",${currentInstallProtocolType},"
+    xhttpH3Up=${xhttpH3Up% mbps}
+    digest=$(printf '%s\n' "${currentUUID}" | md5sum) || return 1
+    subMd5=${digest%% *}
+}
+
+xrayRunning() {
+    if [[ ${release} == alpine ]]; then
+        rc-service xray status >/dev/null 2>&1
+    else
+        systemctl is-active --quiet xray.service
     fi
 }
 
 # 状态展示
 showInstallStatus() {
     if [[ -n "${coreInstallType}" ]]; then
-        if [[ -n $(pgrep -f "xray/xray") ]]; then
+        if xrayRunning; then
             echoContent yellow "\n核心: Xray-core[运行中]"
         else
             echoContent yellow "\n核心: Xray-core[未运行]"
         fi
-
-        # 读取协议类型
-        readInstallProtocolType
 
         if [[ -n ${currentInstallProtocolType} ]]; then
             echoContent yellow "已安装协议: \c"
@@ -440,138 +331,73 @@ removeCoreService() {
         fi
     fi
     # A missing unit must not let cleanup delete files used by an orphan process.
-    if pgrep -f "^/etc/v2ray-agent/${core}/${core}([[:space:]]|$)" >/dev/null 2>&1; then
-        echoContent red " ---> ${core}: managed process is still running; cleanup stopped"
+    local pattern='^/etc/v2ray-agent/xray/xray([[:space:]]|$)'
+    if [[ ${core} == xhttp-subscribe ]]; then
+        pattern='(^|/)openssl s_server .* -cert /etc/v2ray-agent/tls/.* -WWW([[:space:]]|$)'
+    fi
+    if pgrep -f "${pattern}" >/dev/null 2>&1; then
+        echoContent red " ---> ${core} 仍在运行，已停止清理"
         return 1
     fi
     return 0
 }
 
 initVar "$1"
-checkSystem
-checkCPUVendor
+checkSystem || exit 1
+checkCPUVendor || exit 1
 
 readInstallType
-readConfigHostPathUUID
+if [[ -n "${configPath}" ]] && ! readXrayConfig; then
+    echoContent red " ---> 无法读取 Xray 入站配置，请检查配置和 jq"
+    configPath=
+    coreInstallType=
+fi
 
 # -------------------------------------------------------------
 
 # 初始化安装目录
 mkdirTools() {
     mkdir -p /etc/v2ray-agent/tls
-    mkdir -p /etc/v2ray-agent/subscribe_local/default
-    mkdir -p /etc/v2ray-agent/subscribe_local/clashMeta
 }
 # 安装工具包
 installTools() {
-    echoContent skyBlue "\n进度 $1/${totalProgress} : 安装工具"
-    # installTools 可能在 menu() 创建其余目录之前运行。
-    mkdir -p /etc/v2ray-agent
-    touch /etc/v2ray-agent/install.log
-    # 修复ubuntu个别系统问题
-    if [[ "${release}" == "ubuntu" ]]; then
-        dpkg --configure -a
+    echoContent skyBlue "\n安装工具"
+    local tool package
+    if [[ ${release} == ubuntu ]]; then
+        dpkg --configure -a || return 1
     fi
-
-    echoContent green " ---> 检查、安装更新【新机器会很慢，如长时间无反应，请手动停止后重新执行】"
-
-    if [[ "${release}" != "centos" ]]; then
-        ${upgrade} >/etc/v2ray-agent/install.log 2>&1
-    fi
-
-    if grep <"/etc/v2ray-agent/install.log" -q "changed"; then
-        ${updateReleaseInfoChange} >/dev/null 2>&1
-    fi
-
-    if [[ "${release}" == "centos" ]]; then
-        rm -rf /var/run/yum.pid
-        ${installType} epel-release >/dev/null 2>&1
-    fi
-
-    if ! sudo --version >/dev/null 2>&1; then
-        echoContent green " ---> 安装sudo"
-        ${installType} sudo >/dev/null 2>&1
-    fi
-
-    if ! wget --help >/dev/null 2>&1; then
-        echoContent green " ---> 安装wget"
-        ${installType} wget >/dev/null 2>&1
-    fi
-
-    if ! curl --help >/dev/null 2>&1; then
-        echoContent green " ---> 安装curl"
-        ${installType} curl >/dev/null 2>&1
-    fi
-
-    if ! unzip >/dev/null 2>&1; then
-        echoContent green " ---> 安装unzip"
-        ${installType} unzip >/dev/null 2>&1
-    fi
-
-    if ! socat -h >/dev/null 2>&1; then
-        echoContent green " ---> 安装socat"
-        ${installType} socat >/dev/null 2>&1
-    fi
-
-    if ! tar --help >/dev/null 2>&1; then
-        echoContent green " ---> 安装tar"
-        ${installType} tar >/dev/null 2>&1
-    fi
-
-    if ! crontab -l >/dev/null 2>&1; then
-        echoContent green " ---> 安装crontabs"
-        if [[ "${release}" == "ubuntu" || "${release}" == "debian" ]]; then
-            ${installType} cron >/dev/null 2>&1
+    if [[ ${release} == centos ]]; then
+        ${installType} epel-release || return 1
+    elif ! ${upgrade} >/etc/v2ray-agent/install.log 2>&1; then
+        if [[ -n ${updateReleaseInfoChange} ]] && grep -q changed /etc/v2ray-agent/install.log; then
+            ${updateReleaseInfoChange} || return 1
         else
-            ${installType} crontabs >/dev/null 2>&1
+            echoContent red " ---> 更新软件源失败，请检查 /etc/v2ray-agent/install.log"
+            return 1
         fi
     fi
-    if ! jq --help >/dev/null 2>&1; then
-        echoContent green " ---> 安装jq"
-        ${installType} jq >/dev/null 2>&1
-    fi
-
-    if ! command -v ld >/dev/null 2>&1; then
-        echoContent green " ---> 安装binutils"
-        ${installType} binutils >/dev/null 2>&1
-    fi
-
-    if ! openssl help >/dev/null 2>&1; then
-        echoContent green " ---> 安装openssl"
-        ${installType} openssl >/dev/null 2>&1
-    fi
-
-    if ! command -v lsb_release >/dev/null 2>&1; then
-        if [[ "${release}" == "ubuntu" || "${release}" == "debian" ]]; then
-            ${installType} lsb-release >/dev/null 2>&1
-        elif [[ "${release}" == "centos" ]]; then
-            ${installType} redhat-lsb-core >/dev/null 2>&1
-        else
-            ${installType} lsb-release >/dev/null 2>&1
+    for tool in wget curl unzip socat tar crontab jq openssl cmp; do
+        command -v "${tool}" >/dev/null && continue
+        package=${tool}
+        case ${tool} in
+        crontab)
+            package=cron
+            [[ ${release} == centos ]] && package=cronie
+            [[ ${release} == alpine ]] && package=busybox
+            ;;
+        cmp) package=diffutils ;;
+        esac
+        echoContent green " ---> 安装 ${package}"
+        ${installType} "${package}" && command -v "${tool}" >/dev/null || return 1
+    done
+    if [[ ! -x "$HOME/.acme.sh/acme.sh" ]]; then
+        echoContent green " ---> 安装 acme.sh"
+        # get.acme.sh 给首个参数添加 -- 前缀；续期由本脚本的 RenewTLS 负责。
+        if ! curl -fsSL https://get.acme.sh | sh -s -- nocron >/etc/v2ray-agent/tls/acme.log 2>&1 || [[ ! -x "$HOME/.acme.sh/acme.sh" ]]; then
+            echoContent red " ---> acme.sh 安装失败，请检查 /etc/v2ray-agent/tls/acme.log"
+            return 1
         fi
     fi
-
-    if ! lsof -h >/dev/null 2>&1; then
-        echoContent green " ---> 安装lsof"
-        ${installType} lsof >/dev/null 2>&1
-    fi
-
-    if [[ ! -d "$HOME/.acme.sh" ]] || [[ -d "$HOME/.acme.sh" && -z $(find "$HOME/.acme.sh/acme.sh") ]]; then
-        echoContent green " ---> 安装acme.sh"
-        curl -s https://get.acme.sh | sh >/etc/v2ray-agent/tls/acme.log 2>&1
-
-        if [[ ! -d "$HOME/.acme.sh" ]] || [[ -z $(find "$HOME/.acme.sh/acme.sh") ]]; then
-            echoContent red "  acme安装失败--->"
-            tail -n 100 /etc/v2ray-agent/tls/acme.log
-            echoContent yellow "错误排查:"
-            echoContent red "  1.获取Github文件失败，请等待Github恢复后尝试，恢复进度可查看 [https://www.githubstatus.com/]"
-            echoContent red "  2.acme.sh脚本出现bug，可查看[https://github.com/acmesh-official/acme.sh] issues"
-            echoContent red "  3.如纯IPv6机器，请设置NAT64,可执行下方命令，如果添加下方命令还是不可用，请尝试更换其他NAT64"
-            echoContent skyBlue "  sed -i \"1i\\\nameserver 2a00:1098:2b::1\\\nnameserver 2a00:1098:2c::1\\\nnameserver 2a01:4f8:c2c:123f::1\\\nnameserver 2a01:4f9:c010:3f02::1\" /etc/resolv.conf"
-            exit 0
-        fi
-    fi
-
 }
 # 开机启动
 bootStartup() {
@@ -579,7 +405,7 @@ bootStartup() {
     if [[ "${release}" == "alpine" ]]; then
         rc-update add "${serviceName}" default
     else
-        systemctl daemon-reload
+        systemctl daemon-reload || return 1
         systemctl enable "${serviceName}"
     fi
 }
@@ -601,20 +427,18 @@ readSubscribePort() {
     if [[ -f "${serviceFile}" ]]; then
         port=$(sed -n 's/.*-accept[[:space:]]\([0-9][0-9]*\).*/\1/p' "${serviceFile}" | head -n 1)
     fi
-    if isNumber "${port}" && (( 10#${port} > 0 && 10#${port} <= 65535 )); then
-        printf '%s\n' "${port}"
+    if [[ ${port} =~ ^[0-9]{1,5}$ ]] && (( 10#${port} > 0 && 10#${port} <= 65535 )); then
+        printf '%s\n' "$((10#${port}))"
     else
         printf '%s\n' 8443
     fi
 }
 
-installSubscriptionHTTPService() {
-    local opensslPath subscribePort
+subscriptionServiceDefinition() {
+    local opensslPath subscribePort=$1
     opensslPath=$(command -v openssl) || return 1
-    subscribePort=${1:-$(readSubscribePort)}
-    allowPort "${subscribePort}"
     if [[ "${release}" == "alpine" ]]; then
-        cat <<EOF >/etc/init.d/xhttp-subscribe
+        cat <<EOF
 #!/sbin/openrc-run
 
 description="Mihomo YAML HTTPS subscription"
@@ -624,10 +448,8 @@ command_background=true
 directory="/etc/v2ray-agent/subscribe/http"
 pidfile="/run/xhttp-subscribe.pid"
 EOF
-        chmod 755 /etc/init.d/xhttp-subscribe || return 1
-        bootStartup xhttp-subscribe || return 1
     else
-        cat <<EOF >/etc/systemd/system/xhttp-subscribe.service
+        cat <<EOF
 [Unit]
 Description=Mihomo YAML HTTPS subscription
 After=network.target
@@ -646,8 +468,26 @@ PrivateTmp=true
 [Install]
 WantedBy=multi-user.target
 EOF
-        bootStartup xhttp-subscribe.service || return 1
     fi
+}
+
+installSubscriptionHTTPService() {
+    local serviceFile definition
+    serviceFile=$(subscribeServiceFile)
+    definition=$(subscriptionServiceDefinition "$1") || return 1
+    if [[ -f "${serviceFile}" && $(<"${serviceFile}") == "${definition}" ]]; then
+        if [[ "${release}" == alpine ]]; then
+            [[ -x "${serviceFile}" && -L /etc/runlevels/default/xhttp-subscribe ]] && return 0
+        elif systemctl is-enabled --quiet xhttp-subscribe.service; then
+            return 0
+        fi
+    fi
+    allowPort "$1" || return 1
+    printf '%s\n' "${definition}" >"${serviceFile}" || return 1
+    if [[ "${release}" == alpine ]]; then
+        chmod 755 "${serviceFile}" || return 1
+    fi
+    bootStartup "${serviceFile##*/}"
 }
 
 handleSubscriptionHTTPS() {
@@ -662,317 +502,255 @@ handleSubscriptionHTTPS() {
     fi
 }
 
-# 初始化TLS证书域名
-initTLSDomain() {
-    echoContent skyBlue "\n进度 $1/${totalProgress} : 配置 TLS 证书域名"
-    if [[ -n "${currentHost}" && -z "${lastInstallationConfig}" ]]; then
-        echo
-        read -r -p "读取到上次安装记录，是否使用上次安装时的域名 ？[y/n]:" historyDomainStatus
-        if [[ "${historyDomainStatus}" == "y" ]]; then
-            domain=${currentHost}
-            echoContent yellow "\n ---> 域名: ${domain}"
-        else
-            echo
-            echoContent yellow "请输入要配置的域名 例: www.v2ray-agent.com --->"
-            read -r -p "域名:" domain
-        fi
-    elif [[ -n "${currentHost}" && -n "${lastInstallationConfig}" ]]; then
-        domain=${currentHost}
-    else
-        echo
-        echoContent yellow "请输入要配置的域名 例: www.v2ray-agent.com --->"
-        read -r -p "域名:" domain
-    fi
-
-    if [[ -z ${domain} ]]; then
-        echoContent red "  域名不可为空--->"
-        initTLSDomain 3 || return 1
+# 目录换入后必须重启，让 OpenSSL 从新工作目录读取文件。
+activateSubscription() {
+    local port=$1 path="s/clashMeta/${subMd5}"
+    installSubscriptionHTTPService "${port}" || {
+        echoContent red " ---> HTTPS 订阅服务安装失败"
+        return 1
+    }
+    if ! handleSubscriptionHTTPS restart || ! curl -kfs --noproxy '*' --retry 2 --retry-connrefused --max-time 3 \
+        "https://127.0.0.1:${port}/${path}" | cmp -s - "/etc/v2ray-agent/subscribe/http/${path}"; then
+        echoContent red " ---> HTTPS 订阅服务启动或文件校验失败，请检查 ${port} 端口和服务日志"
+        return 1
     fi
 }
 
-# 自定义email
+# 初始化TLS证书域名
+initTLSDomain() {
+    echoContent skyBlue "\n配置 TLS 证书域名"
+    if usePrevious '域名' "${currentHost}"; then
+        domain=${currentHost}
+    else
+        while :; do
+            read -r -p '请输入证书域名（例如 www.example.com）:' domain || return 1
+            [[ ${domain} =~ ^[[:alnum:]-]+(\.[[:alnum:]-]+)+$ ]] && break
+            echoContent red " ---> 域名格式错误，请重新输入"
+        done
+    fi
+    echoContent yellow " ---> 域名: ${domain}"
+}
+
+# ACME 账户邮箱由 acme.sh 自行保存，不直接编辑账户配置。
 customSSLEmail() {
-    if echo "$1" | grep -q "validate email"; then
-        read -r -p "是否重新输入邮箱地址[y/n]:" sslEmailStatus
-        if [[ "${sslEmailStatus}" == "y" ]]; then
-            sed '/ACCOUNT_EMAIL/d' /root/.acme.sh/account.conf >/root/.acme.sh/account.conf_tmp && mv /root/.acme.sh/account.conf_tmp /root/.acme.sh/account.conf
-        else
-            exit 0
-        fi
-    fi
-
-    if [[ -d "/root/.acme.sh" && -f "/root/.acme.sh/account.conf" ]]; then
-        if ! grep -q "ACCOUNT_EMAIL" <"/root/.acme.sh/account.conf" && ! echo "${sslType}" | grep -q "letsencrypt"; then
-            read -r -p "请输入邮箱地址:" sslEmail
-            if echo "${sslEmail}" | grep -q "@"; then
-                echo "ACCOUNT_EMAIL='${sslEmail}'" >>/root/.acme.sh/account.conf
-                echoContent green " ---> 添加完毕"
-            else
-                echoContent yellow "请重新输入正确的邮箱格式[例: username@example.com]"
-                customSSLEmail
-            fi
-        fi
-    fi
-
+    while :; do
+        read -r -p '请输入 ACME 账户邮箱:' sslEmail || return 1
+        [[ ${sslEmail} == ?*@?* ]] && return 0
+        echoContent red " ---> 邮箱格式错误，请重新输入"
+    done
 }
 # DNS API申请证书
 switchDNSAPI() {
-    read -r -p "是否使用DNS API申请证书[支持NAT]？[y/n]:" dnsAPIStatus
-    if [[ "${dnsAPIStatus}" == "y" ]]; then
-        echoContent red "\n=============================================================="
-        echoContent yellow "1.cloudflare[默认]"
-        echoContent yellow "2.aliyun"
-        echoContent red "=============================================================="
-        read -r -p "请选择[回车]使用默认:" selectDNSAPIType
-        case ${selectDNSAPIType} in
-        1)
-            dnsAPIType="cloudflare"
-            ;;
-        2)
-            dnsAPIType="aliyun"
-            ;;
-        *)
-            dnsAPIType="cloudflare"
-            ;;
-        esac
-        initDNSAPIConfig "${dnsAPIType}"
+    local choice parent=${domain#*.}
+    if ! confirm '是否使用 DNS API 申请证书（支持 NAT）？'; then
+        echoContent yellow ' ---> 独立验证需要开放 80/tcp'
+        allowPort 80
+        return $?
     fi
-}
-# 初始化dns配置
-initDNSAPIConfig() {
-    if [[ "$1" == "cloudflare" ]]; then
-        echoContent yellow "\n CF_Token参考配置教程：https://www.v2ray-agent.com/archives/1701160377972\n"
-        read -r -p "请输入API Token:" cfAPIToken
-        if [[ -z "${cfAPIToken}" ]]; then
-            echoContent red " ---> 输入为空，请重新输入"
-            initDNSAPIConfig "$1"
-        else
+    echoContent yellow '1.Cloudflare（默认）\n2.Aliyun'
+    read -r -p '请选择 [回车默认 1]:' choice || return 1
+    case ${choice:-1} in
+    1) dnsAPIType=dns_cf ;;
+    2) dnsAPIType=dns_ali ;;
+    *) echoContent red ' ---> 选择无效'; return 1 ;;
+    esac
+    while :; do
+        if [[ ${dnsAPIType} == dns_cf ]]; then
+            read -rs -p '请输入 Cloudflare API Token:' CF_Token || return 1
             echo
-            if ! echo "${dnsTLSDomain}" | grep -q "\." || [[ -z $(echo "${dnsTLSDomain}" | awk -F "[.]" '{print $1}') ]]; then
-                echoContent green " ---> 不支持此域名申请通配符证书，建议使用此格式[xx.xx.xx]"
-                exit 0
-            fi
-            read -r -p "是否使用*.${dnsTLSDomain}进行API申请通配符证书？[y/n]:" dnsAPIStatus
-        fi
-    elif [[ "$1" == "aliyun" ]]; then
-        read -r -p "请输入Ali Key:" aliKey
-        read -r -p "请输入Ali Secret:" aliSecret
-        if [[ -z "${aliKey}" || -z "${aliSecret}" ]]; then
-            echoContent red " ---> 输入为空，请重新输入"
-            initDNSAPIConfig "$1"
+            [[ -n ${CF_Token} ]] && break
         else
+            read -rs -p '请输入 Ali Key:' Ali_Key || return 1
             echo
-            if ! echo "${dnsTLSDomain}" | grep -q "\." || [[ -z $(echo "${dnsTLSDomain}" | awk -F "[.]" '{print $1}') ]]; then
-                echoContent green " ---> 不支持此域名申请通配符证书，建议使用此格式[xx.xx.xx]"
-                exit 0
-            fi
-            read -r -p "是否使用*.${dnsTLSDomain}进行API申请通配符证书？[y/n]:" dnsAPIStatus
+            read -rs -p '请输入 Ali Secret:' Ali_Secret || return 1
+            echo
+            [[ -n ${Ali_Key} && -n ${Ali_Secret} ]] && break
         fi
+        echoContent red ' ---> 输入为空，请重新输入'
+    done
+    if [[ ${parent} == *.* ]] && confirm "是否申请 *.${parent} 通配符证书？"; then
+        acmeDomain="*.${parent}"
     fi
 }
 # 选择ssl安装类型
 switchSSLType() {
-    if [[ -z "${sslType}" ]]; then
-        echoContent red "\n=============================================================="
-        echoContent yellow "1.letsencrypt[默认]"
-        echoContent yellow "2.zerossl"
-        echoContent yellow "3.buypass[不支持DNS申请]"
-        echoContent red "=============================================================="
-        read -r -p "请选择[回车]使用默认:" selectSSLType
-        case ${selectSSLType} in
-        1)
-            sslType="letsencrypt"
-            ;;
-        2)
-            sslType="zerossl"
-            ;;
-        3)
-            sslType="buypass"
-            ;;
-        *)
-            sslType="letsencrypt"
-            ;;
-        esac
-        if [[ -n "${dnsAPIType}" && "${sslType}" == "buypass" ]]; then
-            echoContent red " ---> buypass不支持API申请证书"
-            exit 0
-        fi
-        echo "${sslType}" >/etc/v2ray-agent/tls/ssl_type
+    local choice
+    echoContent yellow "1.Let's Encrypt（默认）\n2.ZeroSSL\n3.Buypass（不支持 DNS 申请）"
+    read -r -p "请选择 [回车默认 1]:" choice || return 1
+    case ${choice:-1} in
+    1) sslType=letsencrypt ;;
+    2) sslType=zerossl ;;
+    3) sslType=buypass ;;
+    *) echoContent red ' ---> 选择无效'; return 1 ;;
+    esac
+    if [[ -n ${dnsAPIType} && ${sslType} == buypass ]]; then
+        echoContent red " ---> Buypass 不支持 DNS API 申请证书"
+        return 1
     fi
+    printf '%s\n' "${sslType}" >/etc/v2ray-agent/tls/ssl_type
 }
 
 # 安装SSL证书
 acmeInstallSSL() {
-    local dnsAPIDomain="${tlsDomain}"
-    local -a dnsAPIExtraDomain=(-d "${dnsTLSDomain}")
-    local -a sslOptions=()
-    [[ "${ipType}" != 6 ]] || sslOptions+=(--listen-v6)
-    if [[ "${dnsAPIStatus}" == "y" ]]; then
-        dnsAPIDomain="*.${dnsTLSDomain}"
+    local -a sslOptions=(-d "${acmeDomain}" -k ec-256 --server "${sslType}")
+    [[ -z ${sslEmail} ]] || sslOptions+=(--accountemail "${sslEmail}")
+    if [[ -n ${dnsAPIType} ]]; then
+        sslOptions+=(--dns "${dnsAPIType}")
+        [[ ${acmeDomain} == "${domain}" ]] || sslOptions+=(-d "${domain#*.}")
     else
-        # 用户选择不使用通配符时，只为自己输入的子域申请证书，
-        # 避免脚本追加根域 -d ${dnsTLSDomain} 导致根域不属于自己（例如 dpdns.org 等公共后缀）时签发失败
-        dnsAPIExtraDomain=()
+        sslOptions+=(--standalone)
     fi
-
-    if [[ "${dnsAPIType}" == "cloudflare" ]]; then
-        echoContent green " ---> DNS API 生成证书中"
-        sudo CF_Token="${cfAPIToken}" "$HOME/.acme.sh/acme.sh" --issue -d "${dnsAPIDomain}" "${dnsAPIExtraDomain[@]}" --dns dns_cf -k ec-256 --server "${sslType}" "${sslOptions[@]}" 2>&1 | tee -a /etc/v2ray-agent/tls/acme.log >/dev/null
-    elif [[ "${dnsAPIType}" == "aliyun" ]]; then
-        echoContent green " --->  DNS API 生成证书中"
-        sudo Ali_Key="${aliKey}" Ali_Secret="${aliSecret}" "$HOME/.acme.sh/acme.sh" --issue -d "${dnsAPIDomain}" "${dnsAPIExtraDomain[@]}" --dns dns_ali -k ec-256 --server "${sslType}" "${sslOptions[@]}" 2>&1 | tee -a /etc/v2ray-agent/tls/acme.log >/dev/null
-    else
-        echoContent green " ---> 生成证书中"
-        sudo "$HOME/.acme.sh/acme.sh" --issue -d "${tlsDomain}" --standalone -k ec-256 --server "${sslType}" "${sslOptions[@]}" 2>&1 | tee -a /etc/v2ray-agent/tls/acme.log >/dev/null
-    fi
+    echoContent green " ---> 正在申请 ${acmeDomain} 证书"
+    CF_Token="${CF_Token}" Ali_Key="${Ali_Key}" Ali_Secret="${Ali_Secret}" \
+        "$HOME/.acme.sh/acme.sh" --issue "${sslOptions[@]}" >>/etc/v2ray-agent/tls/acme.log 2>&1
 }
 # 检测端口是否占用
 checkPort() {
-    if [[ -n "$1" ]] && lsof -i "tcp:$1" | grep -q LISTEN; then
-        echoContent red "\n ---> $1端口被占用，请手动关闭后安装\n"
-        lsof -i "tcp:$1" | grep LISTEN
-        [[ "${2:-}" == "transaction" ]] && return 1
-        exit 0
+    local portHex protocol
+    local -a protocols=() tables
+    if [[ ! $1 =~ ^[0-9]{1,5}$ ]] || (( 10#$1 < 1 || 10#$1 > 65535 )); then
+        echoContent red ' ---> 端口范围应为 1-65535'
+        return 1
     fi
-    # BusyBox环境下用内核UDP表匹配本地端口，避免把lsof输出误判为占用
-    if [[ ${selectCustomInstallType} == *,1,* ]]; then
-        local udpPortHex udpSockets
-        udpPortHex=$(printf '%04X' "$((10#$1))")
-        udpSockets=$(awk -v port="${udpPortHex}" 'toupper(substr($2, index($2, ":") + 1)) == port { print }' /proc/net/udp)
-        if [[ -n "${udpSockets}" ]]; then
-            echoContent red "\n ---> $1/udp端口被占用，请手动关闭后安装\n"
-            echo "${udpSockets}"
-            [[ "${2:-}" == "transaction" ]] && return 1
-            exit 0
+    [[ ${2:-,2,} == *,2,* ]] && protocols+=(tcp)
+    [[ ${2:-} == *,1,* ]] && protocols+=(udp)
+    printf -v portHex '%04X' "$((10#$1))"
+    for protocol in "${protocols[@]}"; do
+        tables=("/proc/net/${protocol}")
+        [[ ! -e /proc/net/${protocol}6 ]] || tables+=("/proc/net/${protocol}6")
+        # TCP 仅查 LISTEN，UDP 检查所有已绑定的本地端口。
+        if ! awk -v port="${portHex}" -v proto="${protocol}" '
+            (proto == "udp" || $4 == "0A") && substr($2, index($2, ":") + 1) == port { exit 1 }
+        ' "${tables[@]}"; then
+            echoContent red " ---> $1/${protocol} 端口被占用或无法检测"
+            return 1
         fi
+    done
+}
+
+# 只接受目标主机或字面量 *.父域的完整证书对，不能用后缀通配其他主机。
+acmeDomainFor() {
+    local name prefix
+    for name in "$1" "*.${1#*.}"; do
+        prefix="$HOME/.acme.sh/${name}_ecc/${name}"
+        if [[ -s ${prefix}.cer && -s ${prefix}.key ]]; then
+            printf '%s\n' "${name}"
+            return 0
+        fi
+    done
+    return 1
+}
+
+deployTLS() {
+    local base="/etc/v2ray-agent/tls/$1"
+    if ! "$HOME/.acme.sh/acme.sh" --install-cert -d "$2" --ecc \
+        --fullchain-file "${base}.crt" --key-file "${base}.key" >/dev/null ||
+        [[ ! -s ${base}.crt || ! -s ${base}.key ]]; then
+        echoContent red " ---> $1 证书部署失败"
+        return 1
     fi
 }
 
-# 安装TLS
 installTLS() {
-    echoContent skyBlue "\n进度 $1/${totalProgress} : 申请TLS证书\n"
-    readAcmeTLS
-    local tlsDomain=${domain}
-
-    # 安装tls
-    if [[ -f "/etc/v2ray-agent/tls/${tlsDomain}.crt" && -f "/etc/v2ray-agent/tls/${tlsDomain}.key" && -n $(cat "/etc/v2ray-agent/tls/${tlsDomain}.crt") ]] || [[ -d "$HOME/.acme.sh/${tlsDomain}_ecc" && -f "$HOME/.acme.sh/${tlsDomain}_ecc/${tlsDomain}.key" && -f "$HOME/.acme.sh/${tlsDomain}_ecc/${tlsDomain}.cer" ]] || [[ "${installedDNSAPIStatus}" == "true" ]]; then
-        echoContent green " ---> 检测到证书"
-        renewalTLS
-
-        if [[ -z $(find /etc/v2ray-agent/tls/ -name "${tlsDomain}.crt") ]] || [[ -z $(find /etc/v2ray-agent/tls/ -name "${tlsDomain}.key") ]] || [[ -z $(cat "/etc/v2ray-agent/tls/${tlsDomain}.crt") ]]; then
-            if [[ "${installedDNSAPIStatus}" == "true" ]]; then
-                sudo "$HOME/.acme.sh/acme.sh" --installcert -d "*.${dnsTLSDomain}" --fullchainpath "/etc/v2ray-agent/tls/${tlsDomain}.crt" --keypath "/etc/v2ray-agent/tls/${tlsDomain}.key" --ecc >/dev/null
-            else
-                sudo "$HOME/.acme.sh/acme.sh" --installcert -d "${tlsDomain}" --fullchainpath "/etc/v2ray-agent/tls/${tlsDomain}.crt" --keypath "/etc/v2ray-agent/tls/${tlsDomain}.key" --ecc >/dev/null
-            fi
-
-        else
-            if [[ -d "$HOME/.acme.sh/${tlsDomain}_ecc" && -f "$HOME/.acme.sh/${tlsDomain}_ecc/${tlsDomain}.key" && -f "$HOME/.acme.sh/${tlsDomain}_ecc/${tlsDomain}.cer" ]] || [[ "${installedDNSAPIStatus}" == "true" ]]; then
-                if [[ -z "${lastInstallationConfig}" ]]; then
-                    echoContent yellow " ---> 如未过期或者自定义证书请选择[n]\n"
-                    read -r -p "是否重新安装？[y/n]:" reInstallStatus
-                    if [[ "${reInstallStatus}" == "y" ]]; then
-                        rm -rf /etc/v2ray-agent/tls/*
-                        installTLS "$1"
-                    fi
-                fi
-            fi
+    local base="/etc/v2ray-agent/tls/${domain}" acmeDomain
+    local dnsAPIType= CF_Token= Ali_Key= Ali_Secret= sslType= sslEmail= attempt
+    echoContent skyBlue "\n配置 TLS 证书"
+    if acmeDomain=$(acmeDomainFor "${domain}"); then
+        if [[ -s ${base}.crt && -s ${base}.key && -z ${lastInstallationConfig} ]] &&
+            confirm "是否重新部署 ${domain} 的 ACME 证书？"; then
+            deployTLS "${domain}" "${acmeDomain}" || return 1
         fi
-
-    elif [[ -d "$HOME/.acme.sh" ]] && [[ ! -f "$HOME/.acme.sh/${tlsDomain}_ecc/${tlsDomain}.cer" || ! -f "$HOME/.acme.sh/${tlsDomain}_ecc/${tlsDomain}.key" ]]; then
-        switchDNSAPI
-        if [[ -z "${dnsAPIType}" ]]; then
-            echoContent yellow "\n ---> 不采用API申请证书"
-            echoContent green " ---> 安装TLS证书，需要依赖80端口"
-            allowPort 80
-        fi
-
-        switchSSLType
-        customSSLEmail
-        acmeInstallSSL
-        readAcmeTLS
-
-        if [[ "${installedDNSAPIStatus}" == "true" ]]; then
-            sudo "$HOME/.acme.sh/acme.sh" --installcert -d "*.${dnsTLSDomain}" --fullchainpath "/etc/v2ray-agent/tls/${tlsDomain}.crt" --keypath "/etc/v2ray-agent/tls/${tlsDomain}.key" --ecc >/dev/null
-        else
-            sudo "$HOME/.acme.sh/acme.sh" --installcert -d "${tlsDomain}" --fullchainpath "/etc/v2ray-agent/tls/${tlsDomain}.crt" --keypath "/etc/v2ray-agent/tls/${tlsDomain}.key" --ecc >/dev/null
-        fi
-
-        if [[ ! -f "/etc/v2ray-agent/tls/${tlsDomain}.crt" || ! -f "/etc/v2ray-agent/tls/${tlsDomain}.key" ]] || [[ -z $(cat "/etc/v2ray-agent/tls/${tlsDomain}.key") || -z $(cat "/etc/v2ray-agent/tls/${tlsDomain}.crt") ]]; then
-            tail -n 10 /etc/v2ray-agent/tls/acme.log
-            if [[ ${installTLSCount} == "1" ]]; then
-                echoContent red " ---> TLS安装失败，请检查acme日志"
-                exit 0
-            fi
-
-            installTLSCount=1
-            echo
-
-            if tail -n 10 /etc/v2ray-agent/tls/acme.log | grep -q "Could not validate email address as valid"; then
-                echoContent red " ---> 邮箱无法通过SSL厂商验证，请重新输入"
-                echo
-                customSSLEmail "validate email"
-                installTLS "$1"
-            else
-                installTLS "$1"
-            fi
-        fi
-
-        echoContent green " ---> TLS生成成功"
-    else
-        echoContent yellow " ---> 未安装acme.sh"
-        exit 0
+        renewalTLS "${domain}"
+        return $?
     fi
+    if [[ -s ${base}.crt && -s ${base}.key ]]; then
+        echoContent green ' ---> 使用已有自定义证书'
+        return 0
+    fi
+    if [[ ! -x $HOME/.acme.sh/acme.sh ]]; then
+        echoContent red ' ---> 未安装 acme.sh'
+        return 1
+    fi
+    acmeDomain=${domain}
+    switchDNSAPI || return 1
+    switchSSLType || return 1
+    if [[ ${sslType} != letsencrypt ]] && ! grep -q '^ACCOUNT_EMAIL=' "$HOME/.acme.sh/account.conf" 2>/dev/null; then
+        customSSLEmail || return 1
+    fi
+    for attempt in 1 2; do
+        if acmeInstallSSL; then
+            deployTLS "${domain}" "${acmeDomain}" || return 1
+            echoContent green ' ---> TLS 生成成功'
+            return 0
+        fi
+        echoContent red ' ---> 签发失败，请检查 /etc/v2ray-agent/tls/acme.log'
+        [[ ${attempt} == 1 ]] || return 1
+        if tail -n 10 /etc/v2ray-agent/tls/acme.log | grep -q 'Could not validate email address as valid'; then
+            confirm '是否重新输入邮箱地址？' && customSSLEmail || return 1
+        else
+            confirm '是否重新申请证书？' || return 1
+            dnsAPIType=; acmeDomain=${domain}
+            switchDNSAPI || return 1
+        fi
+    done
 }
 
 # 初始化随机字符串
 initRandomPath() {
     local chars="abcdefghijklmnopqrtuxyz"
-    local initCustomPath=
+    local i
+    customPath=
     for i in {1..4}; do
-        initCustomPath+="${chars:RANDOM%${#chars}:1}"
+        customPath+="${chars:RANDOM%${#chars}:1}"
     done
-    customPath=${initCustomPath}
 }
 
 # 自定义/随机路径
 randomPathFunction() {
-    if [[ -n $1 ]]; then
-        echoContent skyBlue "\n进度 $1/${totalProgress} : 生成随机路径"
-    else
-        echoContent skyBlue "生成随机路径"
-    fi
-
-    if [[ -n "${currentPath}" && -z "${lastInstallationConfig}" ]]; then
-        echo
-        read -r -p "读取到上次安装记录，是否使用上次安装时的path路径 ？[y/n]:" historyPathStatus
-        echo
-    elif [[ -n "${currentPath}" && -n "${lastInstallationConfig}" ]]; then
-        historyPathStatus="y"
-    fi
-
-    if [[ "${historyPathStatus}" == "y" ]]; then
+    echoContent skyBlue "\n配置 XHTTP 路径"
+    if usePrevious '路径' "${currentPath}"; then
         customPath=${currentPath}
-        echoContent green " ---> 使用成功\n"
     else
-        echoContent yellow "请输入自定义路径[例: alone]，不需要斜杠，[回车]随机路径"
-        read -r -p '路径:' customPath
+        read -r -p '请输入路径（无需斜杠，回车随机）:' customPath || return 1
         [[ -n "${customPath}" ]] || initRandomPath
         currentPath=${customPath}
     fi
-    echoContent yellow "\n path:${currentPath}"
-    echoContent skyBlue "\n----------------------------"
+    echoContent yellow " ---> 路径: ${currentPath}"
 }
-# 定时任务更新tls证书
+
+# 只管理脚本写入的整行，不改用户自己安排的续期或其他 ACME 任务。
+updateCronTLS() (
+    local job='30 1 * * * /bin/bash /etc/v2ray-agent/install.sh RenewTLS >> /etc/v2ray-agent/crontab_tls.log 2>&1'
+    local tmp err
+    tmp=$(mktemp -d) || return 1
+    trap 'rm -rf "${tmp}"' EXIT
+    if ! err=$(LC_ALL=C crontab -l 2>&1 >"${tmp}/old"); then
+        # Debian/Cronie 与 BusyBox 在首次写入前均可能返回非零。
+        case ${err} in
+        'no crontab for root'|"crontab: can't open 'root': No such file or directory") : >"${tmp}/old" || return 1 ;;
+        *) echoContent red " ---> 读取定时任务失败: ${err}"; return 1 ;;
+        esac
+    fi
+    awk -v job="${job}" '$0 != job' "${tmp}/old" >"${tmp}/new" || return 1
+    if [[ $1 == install ]]; then
+        printf '%s\n' "${job}" >>"${tmp}/new" || return 1
+    fi
+    cmp -s "${tmp}/old" "${tmp}/new" && return 0
+    # BusyBox 的部分写入错误只报到 stderr，需读回确认。
+    if ! crontab "${tmp}/new" || ! crontab -l >"${tmp}/actual" || ! cmp -s "${tmp}/new" "${tmp}/actual"; then
+        echoContent red ' ---> 更新证书定时任务失败'
+        return 1
+    fi
+)
+
 installCronTLS() {
-    echoContent skyBlue "\n进度 $1/${totalProgress} : 添加定时维护证书"
-    crontab -l >/etc/v2ray-agent/backup_crontab.cron
-    local historyCrontab
-    historyCrontab=$(sed '/v2ray-agent/d;/acme.sh/d' /etc/v2ray-agent/backup_crontab.cron)
-    echo "${historyCrontab}" >/etc/v2ray-agent/backup_crontab.cron
-    echo "30 1 * * * /bin/bash /etc/v2ray-agent/install.sh RenewTLS >> /etc/v2ray-agent/crontab_tls.log 2>&1" >>/etc/v2ray-agent/backup_crontab.cron
-    crontab /etc/v2ray-agent/backup_crontab.cron
-    echoContent green "\n ---> 添加定时维护证书成功"
+    updateCronTLS install || return 1
+    echoContent green ' ---> 已设置证书定时任务'
+}
+
+removeCronTLS() {
+    command -v crontab >/dev/null 2>&1 || return 0
+    updateCronTLS remove
 }
 certificateDateEpoch() {
     if [[ "${release}" == "alpine" ]]; then
@@ -983,36 +761,22 @@ certificateDateEpoch() {
 }
 # 更新证书
 renewalTLS() {
-    if [[ -n $1 ]]; then
-        echoContent skyBlue "\n进度 $1/1 : 更新证书"
-    fi
-    local domain=${currentHost}
-    if [[ -z "${currentHost}" && -n "${tlsDomain}" ]]; then
-        domain=${tlsDomain}
-    fi
-    readAcmeTLS
-
-    local acmeCertPath=
-    local acmeInstallDomain="${domain}"
-    if [[ -s "$HOME/.acme.sh/${domain}_ecc/${domain}.cer" && -s "$HOME/.acme.sh/${domain}_ecc/${domain}.key" ]]; then
-        acmeCertPath="$HOME/.acme.sh/${domain}_ecc/${domain}.cer"
-    elif [[ "${installedDNSAPIStatus}" == "true" ]]; then
-        acmeCertPath=$(compgen -G "$HOME/.acme.sh/*${dnsTLSDomain}_ecc/*${dnsTLSDomain}.cer" | head -n 1)
-        acmeInstallDomain="*.${dnsTLSDomain}"
-    fi
-
-    if [[ -z "${acmeCertPath}" || ! -s "${acmeCertPath}" ]]; then
-        if [[ -s "/etc/v2ray-agent/tls/${domain}.crt" && -s "/etc/v2ray-agent/tls/${domain}.key" ]]; then
-            echoContent yellow " ---> 检测到使用自定义证书，无法执行renew操作。"
-        else
-            echoContent red " ---> 未安装"
+    local domain=${1:-${currentHost}} acmeDomain
+    local base="/etc/v2ray-agent/tls/${domain}"
+    echoContent skyBlue "\n检查 TLS 证书: ${domain}"
+    if [[ -z ${domain} ]] || ! acmeDomain=$(acmeDomainFor "${domain}"); then
+        if [[ -n ${domain} && -s ${base}.crt && -s ${base}.key ]]; then
+            echoContent yellow ' ---> 自定义证书不由脚本续期'
+            return 0
         fi
-        return 0
+        echoContent red ' ---> 未安装证书'
+        return 1
     fi
-
-    local certPath="/etc/v2ray-agent/tls/${domain}.crt"
-    if [[ ! -s "${certPath}" ]]; then
+    local acmeCertPath="$HOME/.acme.sh/${acmeDomain}_ecc/${acmeDomain}.cer"
+    local certPath="${base}.crt" deploy=false
+    if [[ ! -s ${certPath} || ! -s ${base}.key ]]; then
         certPath=${acmeCertPath}
+        deploy=true
     fi
 
     local notAfter
@@ -1032,7 +796,7 @@ renewalTLS() {
         return 1
     fi
     local currentTime
-    currentTime=$(date +%s)
+    currentTime=$(date +%s) || return 1
     local remainingSeconds=$((expiryTime - currentTime))
     local remainingDays
     local tlsStatus
@@ -1048,111 +812,111 @@ renewalTLS() {
     echoContent skyBlue " ---> 证书真实到期时间:${notAfter}"
     echoContent skyBlue " ---> 证书剩余天数:${tlsStatus}"
 
-    if ((remainingSeconds > sslRenewalThresholdDays * 86400)); then
+    if ((remainingSeconds > sslRenewalThresholdDays * 86400)) && [[ ${deploy} == false ]]; then
         echoContent green " ---> 证书有效"
         return 0
     fi
 
-    echoContent yellow " ---> 证书进入 ${sslRenewalThresholdDays} 天续期窗口，开始更新"
-    if [[ "${coreInstallType}" == "1" ]]; then
-        handleXray stop
-    fi
-
-    local renewalSuccess=false
-    if sudo "$HOME/.acme.sh/acme.sh" --cron --home "$HOME/.acme.sh" &&
-        sudo "$HOME/.acme.sh/acme.sh" --installcert -d "${acmeInstallDomain}" --fullchainpath "/etc/v2ray-agent/tls/${domain}.crt" --keypath "/etc/v2ray-agent/tls/${domain}.key" --ecc; then
-        local newExpiry
-        local newNotAfter
-        if newNotAfter=$(openssl x509 -in "/etc/v2ray-agent/tls/${domain}.crt" -noout -enddate 2>/dev/null); then
-            newNotAfter=${newNotAfter#notAfter=}
-            if newExpiry=$(certificateDateEpoch "${newNotAfter}" 2>/dev/null) && ((newExpiry > currentTime && newExpiry > expiryTime)); then
-                renewalSuccess=true
-                echoContent green " ---> 证书续期成功，新到期时间:${newNotAfter}"
-            fi
+    local stopped=false status=0 newNotAfter newExpiry
+    # ACME 可能已通过其他任务完成续期，优先部署现有的新证书。
+    if ! openssl x509 -in "${acmeCertPath}" -noout -checkend "$((sslRenewalThresholdDays * 86400))" >/dev/null; then
+        echoContent yellow " ---> 证书进入 ${sslRenewalThresholdDays} 天续期窗口，开始更新"
+        if [[ ${coreInstallType} == 1 && ${xrayVLESSXHTTPTLSPort} == 80 ]]; then
+            handleXray stop || return 1
+            stopped=true
         fi
+        "$HOME/.acme.sh/acme.sh" --renew -d "${acmeDomain}" --ecc || status=1
     fi
-
-    if [[ "${renewalSuccess}" != "true" ]]; then
-        echoContent red " ---> 证书续期失败，下一次定时任务将继续重试"
-        if [[ "${coreInstallType}" == "1" ]]; then
-            handleXray start
-        fi
+    if ((status == 0)) && deployTLS "${domain}" "${acmeDomain}" &&
+        newNotAfter=$(openssl x509 -in "${base}.crt" -noout -enddate) &&
+        newExpiry=$(certificateDateEpoch "${newNotAfter#notAfter=}") &&
+        ((newExpiry > currentTime && (newExpiry > expiryTime || remainingSeconds > sslRenewalThresholdDays * 86400))); then
+        echoContent green " ---> 证书已部署，到期时间: ${newNotAfter#notAfter=}"
+    else
+        echoContent red ' ---> 证书续期或部署失败'
+        [[ ${stopped} == false ]] || handleXray start
         return 1
     fi
 
-    reloadCore
-    if [[ -e /etc/systemd/system/xhttp-subscribe.service || -e /etc/init.d/xhttp-subscribe ]]; then
-        handleSubscriptionHTTPS restart || echoContent red " ---> HTTPS订阅服务重启失败，将沿用旧证书"
+    # 安装时由后续安装流程启动新配置；不要重载旧域名对应的服务。
+    if [[ ${stopped} == true ]]; then
+        handleXray start || status=1
+    elif [[ -z ${1:-} && ${coreInstallType} == 1 ]]; then
+        reloadCore || status=1
     fi
-    return 0
+    if [[ -z ${1:-} && -e $(subscribeServiceFile) ]]; then
+        handleSubscriptionHTTPS restart || {
+            echoContent red ' ---> HTTPS 订阅服务重启失败'
+            status=1
+        }
+    fi
+    return "${status}"
 }
 
 # Download and validate the new binary before replacing the installed core.
 installCoreRelease() (
-    local core=$1 version=$2 coreDir binary tmpDir
+    local version=$1 coreDir=/etc/v2ray-agent/xray binary tmpDir
     local -a wgetArgs=(-q)
     [[ "${version}" =~ ^v[0-9][A-Za-z0-9._-]*$ ]] || {
         echoContent red " ---> 无法读取有效的核心版本，保留当前程序"
         return 1
     }
-    coreDir="/etc/v2ray-agent/${core}"
     mkdir -p "${coreDir}" || return 1
     tmpDir=$(mktemp -d "${coreDir}/.release.XXXXXX") || return 1
     trap 'rm -rf "${tmpDir}"' EXIT
-    if [[ "${release}" != alpine && -n "${wgetShowProgressStatus}" ]]; then
-        wgetArgs+=("${wgetShowProgressStatus}")
+    if [[ "${release}" != alpine ]] && wget --help | grep -q show-progress; then
+        wgetArgs+=(--show-progress)
     fi
     wget "${wgetArgs[@]}" -O "${tmpDir}/archive.zip" \
         "https://github.com/XTLS/Xray-core/releases/download/${version}/${xrayCoreCPUVendor}.zip" &&
         unzip -oq "${tmpDir}/archive.zip" -d "${tmpDir}" || return 1
     binary="${tmpDir}/xray"
     [[ -s "${binary}" ]] && chmod 755 "${binary}" && "${binary}" --version >/dev/null 2>&1 || return 1
-    mv -f "${binary}" "${coreDir}/${core}"
+    # 核心管理沿用现有配置；新装和重装则在安装核心后才写入配置。
+    if [[ ${2:-} == check ]]; then
+        "${binary}" run -test -confdir "${coreDir}/conf" || return 1
+    fi
+    mv -f "${binary}" "${coreDir}/xray"
 )
 
-# 检查wget showProgress
-checkWgetShowProgress() {
-    if [[ "${release}" != "alpine" ]]; then
-        if find /usr/bin /usr/sbin | grep -q "/wget" && wget --help | grep -q show-progress; then
-            wgetShowProgressStatus="--show-progress"
-        fi
-    fi
+# 每次操作只查询一次，回退时显示和选择共用同一份列表。
+xrayVersions() (
+    set -o pipefail
+    local api=https://api.github.com/repos/XTLS/Xray-core/releases
+    case $1 in
+    stable) curl -fsSL "${api}/latest" | jq -er '.tag_name // empty' ;;
+    preview) curl -fsSL "${api}?per_page=5" | jq -er 'map(select(.prerelease and (.draft | not)))[0].tag_name // empty' ;;
+    rollback) curl -fsSL "${api}?per_page=50" | jq -er 'map(select(.prerelease == false and .draft == false))[:5][].tag_name' ;;
+    esac
+)
+
+currentXrayVersion() {
+    /etc/v2ray-agent/xray/xray --version | awk 'NR == 1 && NF >= 2 {print "v" $2}'
 }
-# 安装xray
+
 installXray() {
-    readInstallType
-    local prereleaseStatus=false
-    if [[ "$2" == "true" ]]; then
-        prereleaseStatus=true
+    local version
+    echoContent skyBlue "\n安装 Xray-core"
+    if [[ -f /etc/v2ray-agent/xray/xray ]]; then
+        [[ -z "${lastInstallationConfig}" ]] || return 0
+        echoContent green " ---> 当前版本：$(currentXrayVersion)"
+        confirm "是否更新到最新稳定版？" || return 0
     fi
-
-    echoContent skyBlue "\n进度 $1/${totalProgress} : 安装Xray"
-
-    if [[ ! -f "/etc/v2ray-agent/xray/xray" || "${3:-}" == force ]]; then
-        if [[ "${prereleaseStatus}" == "true" ]]; then
-            version=$(curl -s "https://api.github.com/repos/XTLS/Xray-core/releases?per_page=5" | jq -r ".[]|select (.prerelease==${prereleaseStatus})|.tag_name" | head -1)
-        else
-            version=$(curl -s https://api.github.com/repos/XTLS/Xray-core/releases/latest | jq -r .tag_name)
-        fi
-        echoContent green " ---> Xray-core版本:${version}"
-        installCoreRelease xray "${version}" || return 1
-    else
-        if [[ -z "${lastInstallationConfig}" ]]; then
-            echoContent green " ---> Xray-core版本:$(/etc/v2ray-agent/xray/xray --version | awk '{print $2}' | head -1)"
-            read -r -p "是否更新、升级？[y/n]:" reInstallXrayStatus
-            if [[ "${reInstallXrayStatus}" == "y" ]]; then
-                installXray "$1" "$2" force || return 1
-            fi
-        fi
-    fi
+    version=$(xrayVersions stable) || {
+        echoContent red " ---> 无法获取 Xray-core 稳定版"
+        return 1
+    }
+    echoContent green " ---> Xray-core 版本：${version}"
+    installCoreRelease "${version}"
 }
 
 # xray版本管理
 xrayVersionManageMenu() {
-    echoContent skyBlue "\n进度 $1/${totalProgress} : Xray版本管理"
+    local selectXrayType
+    echoContent skyBlue "\nXray 版本管理"
     if [[ "${coreInstallType}" != "1" ]]; then
         echoContent red " ---> 没有检测到安装目录，请执行脚本安装内容"
-        exit 0
+        return 1
     fi
     echoContent red "\n=============================================================="
     echoContent yellow "1.升级Xray-core"
@@ -1163,137 +927,64 @@ xrayVersionManageMenu() {
     echoContent yellow "6.重启Xray-core"
     echoContent yellow "7.查看日志"
     echoContent red "=============================================================="
-    read -r -p "请选择:" selectXrayType
-    if [[ "${selectXrayType}" == "1" ]]; then
-        prereleaseStatus=false
-        updateXray
-    elif [[ "${selectXrayType}" == "2" ]]; then
-        prereleaseStatus=true
-        updateXray
-    elif [[ "${selectXrayType}" == "3" ]]; then
-        echoContent yellow "\n1.只可以回退最近的五个版本"
-        echoContent yellow "2.不保证回退后一定可以正常使用"
-        echoContent yellow "3.如果回退的版本不支持当前的config，则会无法连接，谨慎操作"
-        echoContent skyBlue "------------------------Version-------------------------------"
-        curl -s "https://api.github.com/repos/XTLS/Xray-core/releases?per_page=50" | jq -r '.[] | select(.prerelease == false and .draft == false) | .tag_name' | head -5 | awk '{print ""NR""":"$0}'
-        echoContent skyBlue "--------------------------------------------------------------"
-        read -r -p "请输入要回退的版本:" selectXrayVersionType
-        version=$(curl -s "https://api.github.com/repos/XTLS/Xray-core/releases?per_page=50" | jq -r '.[] | select(.prerelease == false and .draft == false) | .tag_name' | head -5 | awk '{print ""NR""":"$0}' | grep "${selectXrayVersionType}:" | awk -F "[:]" '{print $2}')
-        if [[ -n "${version}" ]]; then
-            updateXray "${version}"
-        else
-            echoContent red "\n ---> 输入有误，请重新输入"
-            xrayVersionManageMenu 1
-        fi
-    elif [[ "${selectXrayType}" == "4" ]]; then
-        handleXray stop
-    elif [[ "${selectXrayType}" == "5" ]]; then
-        handleXray start
-    elif [[ "${selectXrayType}" == "6" ]]; then
-        reloadCore
-    elif [[ "${selectXrayType}" == "7" ]]; then
-        checkLog 1
-    fi
+    read -r -p "请选择 [回车取消]:" selectXrayType || return 1
+    case "${selectXrayType}" in
+    1) updateXray stable ;;
+    2) updateXray preview ;;
+    3) updateXray rollback ;;
+    4) handleXray stop ;;
+    5) handleXray start ;;
+    6) reloadCore ;;
+    7) checkLog ;;
+    '') return 0 ;;
+    *) echoContent red " ---> 选择无效"; return 1 ;;
+    esac
 }
 
 # 更新Xray
 updateXray() {
-    readInstallType
-
-    if [[ -z "${coreInstallType}" || "${coreInstallType}" != "1" ]]; then
-
-        if [[ "${prereleaseStatus}" == "true" ]]; then
-            version=$(curl -s "https://api.github.com/repos/XTLS/Xray-core/releases?per_page=5" | jq -r ".[]|select (.prerelease==${prereleaseStatus})|.tag_name" | head -1)
-        else
-            version=$(curl -s https://api.github.com/repos/XTLS/Xray-core/releases/latest | jq -r .tag_name)
+    local current version action=更新 choice i
+    local -a versions
+    current=$(currentXrayVersion)
+    echoContent green " ---> 当前版本：${current}"
+    version=$(xrayVersions "$1") || {
+        echoContent red " ---> 未获取到可用的 Xray-core 版本"
+        return 1
+    }
+    if [[ $1 == rollback ]]; then
+        echoContent yellow "仅列出最近五个稳定版，旧版可能不兼容当前配置。"
+        mapfile -t versions <<<"${version}"
+        for i in "${!versions[@]}"; do
+            echoContent skyBlue "$((i + 1)).${versions[i]}"
+        done
+        read -r -p "请选择要回退的版本编号 [回车取消]:" choice || return 1
+        [[ -n "${choice}" ]] || return 0
+        if [[ ! ${choice} =~ ^[1-5]$ ]] || (( choice > ${#versions[@]} )); then
+            echoContent red " ---> 输入有误"
+            return 1
         fi
-
-        if [[ -n "$1" ]]; then
-            version=$1
-        fi
-
-        echoContent green " ---> Xray-core版本:${version}"
-
-        installCoreRelease xray "${version}" || return 1
-        handleXray stop transaction || return 1
-        handleXray start transaction || return 1
-    else
-        echoContent green " ---> 当前版本:v$(/etc/v2ray-agent/xray/xray --version | awk '{print $2}' | head -1)"
-
-        if [[ "${prereleaseStatus}" == "true" ]]; then
-            remoteVersion=$(curl -s "https://api.github.com/repos/XTLS/Xray-core/releases?per_page=5" | jq -r ".[]|select (.prerelease==${prereleaseStatus})|.tag_name" | head -1)
-        else
-            remoteVersion=$(curl -s https://api.github.com/repos/XTLS/Xray-core/releases/latest | jq -r .tag_name)
-        fi
-
-        if [[ "${prereleaseStatus}" == "true" ]]; then
-            echoContent green " ---> 最新Pre版本:${remoteVersion}"
-        else
-            echoContent green " ---> 最新版本:${remoteVersion}"
-        fi
-
-        if [[ -n "$1" ]]; then
-            version=$1
-        else
-            version=${remoteVersion}
-        fi
-
-        if [[ -n "$1" ]]; then
-            read -r -p "回退版本为${version}，是否继续？[y/n]:" rollbackXrayStatus
-            if [[ "${rollbackXrayStatus}" == "y" ]]; then
-                echoContent green " ---> 当前Xray-core版本:$(/etc/v2ray-agent/xray/xray --version | awk '{print $2}' | head -1)"
-
-                installCoreRelease xray "${version}" || return 1
-                handleXray stop transaction || return 1
-                handleXray start transaction || return 1
-            else
-                echoContent green " ---> 放弃回退版本"
-            fi
-        elif [[ "${version}" == "v$(/etc/v2ray-agent/xray/xray --version | awk '{print $2}' | head -1)" ]]; then
-            if [[ "${prereleaseStatus}" == "true" ]]; then
-                read -r -p "当前版本与最新Pre版本相同，是否重新安装？[y/n]:" reInstallXrayStatus
-            else
-                read -r -p "当前版本与最新版相同，是否重新安装？[y/n]:" reInstallXrayStatus
-            fi
-            if [[ "${reInstallXrayStatus}" == "y" ]]; then
-                installCoreRelease xray "${version}" || return 1
-                handleXray stop transaction || return 1
-                handleXray start transaction || return 1
-            else
-                echoContent green " ---> 放弃重新安装"
-            fi
-        else
-            if [[ "${prereleaseStatus}" == "true" ]]; then
-                read -r -p "最新Pre版本为:${version}，是否更新？[y/n]:" installXrayStatus
-            else
-                read -r -p "最新版本为:${version}，是否更新？[y/n]:" installXrayStatus
-            fi
-            if [[ "${installXrayStatus}" == "y" ]]; then
-                installCoreRelease xray "${version}" || return 1
-                handleXray stop transaction || return 1
-                handleXray start transaction || return 1
-            else
-                echoContent green " ---> 放弃更新"
-            fi
-
-        fi
+        version=${versions[choice - 1]}
+        action=回退
+    elif [[ "${version}" == "${current}" ]]; then
+        action=重新安装
     fi
+    confirm "是否${action} Xray-core ${version}？" || return 0
+    installCoreRelease "${version}" check || return 1
+    reloadCore
 }
 
 # Xray开机自启
 installXrayService() {
-    echoContent skyBlue "\n进度 $1/${totalProgress} : 配置Xray开机自启"
-    execStart='/etc/v2ray-agent/xray/xray run -confdir /etc/v2ray-agent/xray/conf'
-    if [[ -n $(find /bin /usr/bin -name "systemctl") ]]; then
-        rm -rf /etc/systemd/system/xray.service
-        cat <<EOF >/etc/systemd/system/xray.service
+    echoContent skyBlue "\n配置 Xray 开机自启"
+    if [[ "${release}" != alpine ]]; then
+        cat <<EOF >/etc/systemd/system/xray.service || return 1
 [Unit]
 Description=Xray Service
 Documentation=https://github.com/xtls
 After=network.target nss-lookup.target
 [Service]
 User=root
-ExecStart=${execStart}
+ExecStart=/etc/v2ray-agent/xray/xray run -confdir /etc/v2ray-agent/xray/conf
 Restart=on-failure
 RestartPreventExitStatus=23
 LimitNPROC=infinity
@@ -1301,10 +992,9 @@ LimitNOFILE=infinity
 [Install]
 WantedBy=multi-user.target
 EOF
-        bootStartup "xray.service"
-        echoContent green " ---> 配置Xray开机自启成功"
-    elif [[ "${release}" == "alpine" ]]; then
-        cat <<EOF >/etc/init.d/xray
+        bootStartup xray.service || return 1
+    else
+        cat <<EOF >/etc/init.d/xray || return 1
 #!/sbin/openrc-run
 
 description="xray service"
@@ -1313,48 +1003,29 @@ command_args="run -confdir /etc/v2ray-agent/xray/conf"
 command_background=true
 pidfile="/var/run/xray.pid"
 EOF
-        chmod +x /etc/init.d/xray
-        bootStartup "xray"
+        chmod +x /etc/init.d/xray || return 1
+        bootStartup xray || return 1
     fi
+    echoContent green " ---> 配置 Xray 开机自启成功"
 }
 
 # 操作xray
 handleXray() {
-    if [[ -n $(find /bin /usr/bin -name "systemctl") ]] && [[ -n $(find /etc/systemd/system/ -name "xray.service") ]]; then
-        if [[ -z $(pgrep -f "xray/xray") ]] && [[ "$1" == "start" ]]; then
-            systemctl start xray.service
-        elif [[ -n $(pgrep -f "xray/xray") ]] && [[ "$1" == "stop" ]]; then
-            systemctl stop xray.service
-        fi
-    elif [[ -f "/etc/init.d/xray" ]]; then
-        if [[ -z $(pgrep -f "xray/xray") ]] && [[ "$1" == "start" ]]; then
-            rc-service xray start
-        elif [[ -n $(pgrep -f "xray/xray") ]] && [[ "$1" == "stop" ]]; then
-            rc-service xray stop
-        fi
+    local action=$1 label=启动 serviceFile=/etc/systemd/system/xray.service
+    local -a service=(systemctl "${action}" xray.service)
+    if [[ "${release}" == alpine ]]; then
+        serviceFile=/etc/init.d/xray
+        service=(rc-service xray "${action}")
     fi
-
-    sleep 0.8
-
-    if [[ "$1" == "start" ]]; then
-        if [[ -n $(pgrep -f "xray/xray") ]]; then
-            echoContent green " ---> Xray启动成功"
-        else
-            echoContent red "Xray启动失败"
-            echoContent red "请手动执行以下的命令后【/etc/v2ray-agent/xray/xray -confdir /etc/v2ray-agent/xray/conf】将错误日志进行反馈"
-            [[ "${2:-}" == "transaction" ]] && return 1
-            exit 0
-        fi
-    elif [[ "$1" == "stop" ]]; then
-        if [[ -z $(pgrep -f "xray/xray") ]]; then
-            echoContent green " ---> Xray关闭成功"
-        else
-            echoContent red "xray关闭失败"
-            echoContent red "请手动执行【ps -ef|grep -v grep|grep xray|awk '{print \$2}'|xargs kill -9】"
-            [[ "${2:-}" == "transaction" ]] && return 1
-            exit 0
-        fi
+    if [[ ${action} == stop ]]; then
+        label=关闭
+        [[ -f "${serviceFile}" ]] || return 0
     fi
+    if ! "${service[@]}" || { [[ ${action} == start ]] && ! xrayRunning; }; then
+        echoContent red " ---> Xray ${label}失败，请检查服务日志"
+        return 1
+    fi
+    echoContent green " ---> Xray ${label}成功"
 }
 
 addXrayOutbound() {
@@ -1379,31 +1050,19 @@ initXrayConfig() {
     coreInstallType=1
     configPath=/etc/v2ray-agent/xray/conf/
     mkdir -p "${configPath}" || return 1
-    echoContent skyBlue "\n进度 $1/${totalProgress} : 初始化Xray配置"
-    echo
+    echoContent skyBlue "\n初始化 Xray 配置"
     local uuid=
-    if [[ -n "${currentUUID}" && -z "${lastInstallationConfig}" ]]; then
-        read -r -p "读取到上次用户配置，是否使用上次安装的配置 ？[y/n]:" historyUUIDStatus
-        if [[ "${historyUUIDStatus}" == "y" ]]; then
-            uuid=${currentUUID}
-            echoContent green "\n ---> 使用成功"
-        fi
-    elif [[ -n "${currentUUID}" && -n "${lastInstallationConfig}" ]]; then
+    if usePrevious UUID "${currentUUID}"; then
         uuid=${currentUUID}
-    fi
-
-    if [[ -z "${uuid}" ]]; then
-        read -r -p "请输入合法的UUID，[回车]随机UUID:" uuid
-        echo
-        [[ -n "${uuid}" ]] || uuid=$(/etc/v2ray-agent/xray/xray uuid)
-        echoContent green "\n ${uuid}"
-        echo
+    else
+        read -r -p "请输入 UUID [回车随机生成]:" uuid || return 1
+        [[ -n "${uuid}" ]] || uuid=$(/etc/v2ray-agent/xray/xray uuid) || return 1
     fi
 
     # log
     if [[ ! -f "/etc/v2ray-agent/xray/conf/00_log.json" ]]; then
 
-        cat <<EOF >/etc/v2ray-agent/xray/conf/00_log.json
+        cat <<EOF >/etc/v2ray-agent/xray/conf/00_log.json || return 1
 {
   "log": {
     "error": "/etc/v2ray-agent/xray/error.log",
@@ -1416,7 +1075,7 @@ EOF
 
     if [[ ! -f "/etc/v2ray-agent/xray/conf/12_policy.json" ]]; then
 
-        cat <<EOF >/etc/v2ray-agent/xray/conf/12_policy.json
+        cat <<EOF >/etc/v2ray-agent/xray/conf/12_policy.json || return 1
 {
   "policy": {
       "levels": {
@@ -1433,7 +1092,7 @@ EOF
     addXrayOutbound "z_direct_outbound" || return 1
     # dns
     if [[ ! -f "/etc/v2ray-agent/xray/conf/11_dns.json" ]]; then
-        cat <<EOF >/etc/v2ray-agent/xray/conf/11_dns.json
+        cat <<EOF >/etc/v2ray-agent/xray/conf/11_dns.json || return 1
 {
     "dns": {
         "servers": [
@@ -1444,76 +1103,56 @@ EOF
 EOF
     fi
 
-    initXrayXHTTPTLSPort || return 1
+    initXrayXHTTPTLSPort "$1" || return 1
     if [[ ${selectCustomInstallType} == *,1,* ]] &&
-        { [[ -z "${lastInstallationConfig}" ]] || ! jq -e '[.inbounds[] | select(.streamSettings.tlsSettings.alpn[0] == "h3")] | any' "${inboundConfig}" >/dev/null; }; then
-        read -r -p "请输入期望的本地下载速度（Mbps，仅 H3 直连生效）[回车默认50，填0不设置]:" xhttpH3Up
+        [[ -z "${lastInstallationConfig}" || ${currentInstallProtocolType} != *,1,* ]]; then
+        read -r -p "请输入 H3 直连目标速度（Mbps）[回车默认 50，填 0 不设置]:" xhttpH3Up || return 1
         xhttpH3Up=${xhttpH3Up:-50}
         isNumber "${xhttpH3Up}" || {
             echoContent red " ---> 请输入整数Mbps"
-            exit 0
+            return 1
         }
     fi
     buildXrayXHTTPConfig "${xHTTPTLSPort}" "${domain}" "${customPath}" "${uuid}" "${selectCustomInstallType}" "${xhttpH3Up}" >"${inboundConfig}" || return 1
 }
 
-# 通用
-defaultBase64Code() {
-    local port=$1
-    local nodeName=$2
-    local id=$3
-    local add=$4
-    local path=$5
-    local alpn=${6:-h2}
-    local xhttpMode=packet-up
-    [[ "${alpn}" == "h3" ]] && xhttpMode=auto
-    local xhttpTLSURI
-    xhttpTLSURI=$(buildVLESSXHTTPTLSURI "${add}" "${port}" "${id}" "${currentHost}" "${path}" "${xhttpMode}" "${nodeName}" "${alpn}") || return 1
-    echoContent yellow " ---> 通用格式(VLESS+XHTTP+TLS)"
-    echoContent green "    ${xhttpTLSURI}"
-    printf '%s\n' "${xhttpTLSURI}" >>"/etc/v2ray-agent/subscribe_local/default/${nodeName}" || return 1
-    buildMihomoXHTTPTLSNode "${add}" "${port}" "${id}" "${currentHost}" "${path}" "${xhttpMode}" "${nodeName}" "${alpn}" >>"/etc/v2ray-agent/subscribe_local/clashMeta/${nodeName}" || return 1
+# 两种格式共用节点参数，直接追加到本次发布的临时文件。
+appendNode() {
+    local mode=packet-up
+    [[ $3 == h3 ]] && mode=auto
+    local args=("$1" "${xrayVLESSXHTTPTLSPort}" "${currentUUID}" "${currentHost}" "${currentPath}xHTTP" "${mode}" "$2" "$3")
+    buildVLESSXHTTPTLSURI "${args[@]}" >>"$4" || return 1
+    buildMihomoXHTTPTLSNode "${args[@]}" >>"$5"
 }
 
-# 生成账号
-showAccounts() {
-    local uuidValue nodeTag nodeName
-    readInstallType
-    readInstallProtocolType
-    readConfigHostPathUUID
+readSetting() {
+    local value=
+    [[ ! -s "$1" ]] || IFS= read -r value <"$1"
+    printf '%s' "${value%$'\r'}"
+}
 
-    echo
-    rm -rf /etc/v2ray-agent/subscribe_local/default/* /etc/v2ray-agent/subscribe_local/clashMeta/*
-    [[ -n "${currentInstallProtocolType}" ]] || return 1
-    uuidValue=$(jq -r '.inbounds[0].settings.clients[0].id' "${inboundConfig}") || return 1
-    [[ -s "/etc/v2ray-agent/cdn" ]] && xhttpPreferredCNAME=$(head -n 1 "/etc/v2ray-agent/cdn" | tr -d '\r\n')
-    [[ -s "/etc/v2ray-agent/xhttp-direct-address" ]] && xhttpDirectAddress=$(head -n 1 "/etc/v2ray-agent/xhttp-direct-address" | tr -d '\r\n')
-    [[ -n "${xhttpDirectAddress}" ]] || xhttpDirectAddress=$(getPublicIP)
-    echoContent skyBlue "\n================================ VLESS XHTTP TLS ================================\n"
-    # 节点名用本机标识，整合多台机器时一眼看得出来自哪台
-    [[ -s "/etc/v2ray-agent/nodeTag" ]] && nodeTag=$(head -n 1 "/etc/v2ray-agent/nodeTag" | tr -d '\r\n')
-    [[ -n "${nodeTag}" ]] || nodeTag=${uuidValue%%-*}
-    nodeName=${nodeTag}
-    if [[ ${currentInstallProtocolType} == *,1,* ]]; then
-        [[ ${currentInstallProtocolType} == *,2,* ]] && nodeName="${nodeTag}_h3"
-        echoContent skyBlue "\n ---> 账号:${nodeName}"
-        defaultBase64Code "${xrayVLESSXHTTPTLSPort}" "${nodeName}" "${uuidValue}" "${xhttpDirectAddress}" "${currentPath}xHTTP" h3 || return 1
-    fi
+writeLocalNodes() {
+    local tag direct cdn
+    tag=$(readSetting /etc/v2ray-agent/nodeTag)
+    tag=${tag:-${currentUUID%%-*}}
     if [[ ${currentInstallProtocolType} == *,2,* ]]; then
-        nodeName="${nodeTag}_cdn1"
-        echoContent skyBlue "\n ---> 账号:${nodeName}"
-        defaultBase64Code "${xrayVLESSXHTTPTLSPort}" "${nodeName}" "${uuidValue}" "${xhttpPreferredCNAME}" "${currentPath}xHTTP" h2 || return 1
-        nodeName="${nodeName}_h3"
-        echoContent skyBlue "\n ---> 账号:${nodeName}"
-        defaultBase64Code "${xrayVLESSXHTTPTLSPort}" "${nodeName}" "${uuidValue}" "${xhttpPreferredCNAME}" "${currentPath}xHTTP" h3 || return 1
+        cdn=$(readSetting /etc/v2ray-agent/cdn)
+        cdn=${cdn:-${currentHost}}
+        appendNode "${cdn}" "${tag}_cdn1" h2 "$@" || return 1
+        appendNode "${cdn}" "${tag}_cdn1_h3" h3 "$@" || return 1
+        tag+=_h3
+    fi
+    if [[ ${currentInstallProtocolType} == *,1,* ]]; then
+        direct=$(readSetting /etc/v2ray-agent/xhttp-direct-address)
+        [[ -n "${direct}" ]] || direct=$(getPublicIP)
+        [[ -n "${direct}" ]] || { echoContent red " ---> 无法获取 H3 直连地址"; return 1; }
+        appendNode "${direct}" "${tag}" h3 "$@" || return 1
     fi
 }
 unInstall() {
-    read -r -p "是否确认卸载安装内容？[y/n]:" unInstallStatus
-    if [[ "${unInstallStatus}" != "y" ]]; then
-        echoContent green " ---> 放弃卸载"
-        menu
-        exit 0
+    if ! confirm "是否确认卸载安装内容？"; then
+        echoContent green " ---> 已取消"
+        return 0
     fi
     echoContent yellow " ---> 脚本不会删除acme相关配置，删除请手动执行 [rm -rf /root/.acme.sh]"
     removeCoreService xhttp-subscribe || {
@@ -1524,23 +1163,24 @@ unInstall() {
         echoContent red " ---> Xray service清理失败，已停止卸载"
         return 1
     }
-    rm -rf /etc/v2ray-agent
-    rm -rf /usr/bin/xasma /usr/sbin/xasma
+    removeCronTLS || return 1
+    rm -rf /etc/v2ray-agent || return 1
+    rm -f /usr/bin/xasma /usr/sbin/xasma || return 1
     echoContent green " ---> 卸载快捷方式完成"
-    echoContent green " ---> 卸载v2ray-agent脚本完成"
+    echoContent green " ---> 卸载 xhttp-agent 完成"
 }
 
 checkLog() {
     if [[ -z "${configPath}" ]]; then
         echoContent red " ---> 没有检测到安装目录，请执行脚本安装内容"
-        exit 0
+        return 1
     fi
     local logStatus=false
     if grep -q "access" ${configPath}00_log.json; then
         logStatus=true
     fi
 
-    echoContent skyBlue "\n功能 $1/${totalProgress} : 查看日志"
+    echoContent skyBlue "\n查看日志"
     echoContent red "\n=============================================================="
     echoContent yellow "# 建议仅调试时打开access日志\n"
 
@@ -1557,13 +1197,13 @@ checkLog() {
     echoContent yellow "6.清空日志"
     echoContent red "=============================================================="
 
-    read -r -p "请选择:" selectAccessLogType
+    read -r -p "请选择 [回车取消]:" selectAccessLogType || return 1
     local configPathLog=${configPath//conf\//}
 
     case ${selectAccessLogType} in
     1)
         if [[ "${logStatus}" == "false" ]]; then
-            cat <<EOF >${configPath}00_log.json
+            cat <<EOF >${configPath}00_log.json || return 1
 {
   "log": {
     "access":"${configPathLog}access.log",
@@ -1573,7 +1213,7 @@ checkLog() {
 }
 EOF
         else
-            cat <<EOF >${configPath}00_log.json
+            cat <<EOF >${configPath}00_log.json || return 1
 {
   "log": {
     "error": "${configPathLog}error.log",
@@ -1583,8 +1223,8 @@ EOF
 EOF
         fi
 
-        reloadCore
-        checkLog 1
+        reloadCore || return 1
+        echoContent green " ---> 日志设置已更新"
         ;;
     2)
         tail -f "${configPathLog}access.log"
@@ -1602,9 +1242,11 @@ EOF
         tail -n 100 /etc/v2ray-agent/tls/acme.log
         ;;
     6)
-        echo >"${configPathLog}access.log"
+        echo >"${configPathLog}access.log" || return 1
         echo >"${configPathLog}error.log"
         ;;
+    '') return 0 ;;
+    *) echoContent red " ---> 选择无效"; return 1 ;;
     esac
 }
 
@@ -1629,68 +1271,32 @@ aliasInstall() {
 }
 
 reloadCore() {
-    readInstallType
-
-    if [[ "${coreInstallType}" == "1" ]]; then
-        handleXray stop "${1:-}" || return 1
-        handleXray start "${1:-}" || return 1
-    fi
+    handleXray stop && handleXray start
 }
 
-# 本机标识与节点地址
+# 未选择的模式不问地址，只有直连地址留空时才查询公网 IP。
+saveSetting() {
+    local file=/etc/v2ray-agent/$1 label=$2 fallback=$3 value
+    value=$(readSetting "${file}")
+    if ! usePrevious "${label}" "${value}"; then
+        read -r -p "请输入${label} [回车使用 ${fallback:-公网 IP}]:" value || return 1
+        value=${value:-${fallback}}
+        if [[ -z ${value} ]]; then
+            value=$(getPublicIP) || { echoContent red " ---> 无法获取公网 IP，请手动填写直连地址"; return 1; }
+        fi
+        printf '%s\n' "${value}" >"${file}" || return 1
+    fi
+    echoContent green " ---> ${label}：${value}"
+}
+
 setupXHTTPSubscriptionAddresses() {
-    local addressInput currentNodeTag currentDirectAddress currentPreferredCNAME
-    echoContent skyBlue "\n进度 9/${totalProgress} : 本机标识"
-    nodeTag=
-    [[ -s "/etc/v2ray-agent/nodeTag" ]] && currentNodeTag=$(head -n 1 "/etc/v2ray-agent/nodeTag" | tr -d '\r\n')
-    if [[ -n "${currentNodeTag}" && -z "${lastInstallationConfig}" ]]; then
-        read -r -p "读取到上次安装记录，是否使用上次安装时的本机标识？[y/n]:" historyNodeTagStatus
-        echo
-        [[ "${historyNodeTagStatus}" == "y" ]] && nodeTag=${currentNodeTag}
-    elif [[ -n "${currentNodeTag}" && -n "${lastInstallationConfig}" ]]; then
-        nodeTag=${currentNodeTag}
-    fi
-    if [[ -z "${nodeTag}" ]]; then
-        read -r -p "请输入本机标识（节点名前缀）[回车使用 ${domain}]:" addressInput
-        nodeTag=${addressInput:-${domain}}
-    fi
-    printf '%s\n' "${nodeTag}" >/etc/v2ray-agent/nodeTag || return 1
-    echoContent green "\n ---> 本机标识:${nodeTag}"
+    echoContent skyBlue "\n本机标识与节点地址"
+    saveSetting nodeTag 本机标识 "${domain}" || return 1
     if [[ ${selectCustomInstallType} == *,1,* ]]; then
-        echoContent skyBlue "\n进度 10/${totalProgress} : H3直连地址"
-        xhttpDirectAddress=
-        [[ -s "/etc/v2ray-agent/xhttp-direct-address" ]] && currentDirectAddress=$(head -n 1 "/etc/v2ray-agent/xhttp-direct-address" | tr -d '\r\n')
-        if [[ -n "${currentDirectAddress}" && -z "${lastInstallationConfig}" ]]; then
-            read -r -p "读取到上次安装记录，是否使用上次安装时的H3直连IP/域名？[y/n]:" historyDirectAddressStatus
-            echo
-            [[ "${historyDirectAddressStatus}" == "y" ]] && xhttpDirectAddress=${currentDirectAddress}
-        elif [[ -n "${currentDirectAddress}" && -n "${lastInstallationConfig}" ]]; then
-            xhttpDirectAddress=${currentDirectAddress}
-        fi
-        if [[ -z "${xhttpDirectAddress}" ]]; then
-            read -r -p "请输入H3直连IP/域名[回车使用 公网IP]:" addressInput
-            xhttpDirectAddress=${addressInput:-$(getPublicIP)}
-        fi
-        printf '%s\n' "${xhttpDirectAddress}" >/etc/v2ray-agent/xhttp-direct-address || return 1
-        echoContent green "\n ---> 直连地址:${xhttpDirectAddress}"
+        saveSetting xhttp-direct-address 'H3 直连 IP/域名' '' || return 1
     fi
     if [[ ${selectCustomInstallType} == *,2,* ]]; then
-        echoContent skyBlue "\n进度 11/${totalProgress} : CDN优选CNAME"
-        xhttpPreferredCNAME=
-        [[ -s "/etc/v2ray-agent/cdn" ]] && currentPreferredCNAME=$(head -n 1 "/etc/v2ray-agent/cdn" | tr -d '\r\n')
-        if [[ -n "${currentPreferredCNAME}" && -z "${lastInstallationConfig}" ]]; then
-            read -r -p "读取到上次安装记录，是否使用上次安装时的优选CNAME？[y/n]:" historyPreferredCNAMEStatus
-            echo
-            [[ "${historyPreferredCNAMEStatus}" == "y" ]] && xhttpPreferredCNAME=${currentPreferredCNAME}
-        elif [[ -n "${currentPreferredCNAME}" && -n "${lastInstallationConfig}" ]]; then
-            xhttpPreferredCNAME=${currentPreferredCNAME}
-        fi
-        if [[ -z "${xhttpPreferredCNAME}" ]]; then
-            read -r -p "请输入优选CNAME[回车使用 证书域名 ${domain}]:" addressInput
-            xhttpPreferredCNAME=${addressInput:-${domain}}
-        fi
-        printf '%s\n' "${xhttpPreferredCNAME}" >/etc/v2ray-agent/cdn || return 1
-        echoContent green "\n ---> 优选CNAME:${xhttpPreferredCNAME}"
+        saveSetting cdn 'CDN 优选地址' "${domain}" || return 1
     fi
 }
 
@@ -1699,58 +1305,45 @@ customXrayInstall() {
     echoContent skyBlue "\n========================个性化安装============================"
     echoContent yellow "1.H3直连"
     echoContent yellow "2.CDN(H2+H3)"
-    read -r -p "请选择（可多选，英文逗号分隔）:" selectCustomInstallType
+    read -r -p "请选择（可多选，英文逗号分隔）[回车取消]:" selectCustomInstallType || return 1
+    [[ -n ${selectCustomInstallType} ]] || return 0
     echoContent skyBlue "--------------------------------------------------------------"
-    if [[ ${selectCustomInstallType} == *，* ]]; then
-        echoContent red " ---> 请使用英文逗号分隔"
-        exit 0
-    fi
-    if [[ ! "${selectCustomInstallType}" =~ ^(1|2)(,(1|2))?$ ]]; then
-        echoContent red " ---> 仅支持选择1、2或1,2"
-        exit 0
+    if [[ ! "${selectCustomInstallType}" =~ ^(1|2|1,2|2,1)$ ]]; then
+        echoContent red " ---> 请选择 1、2 或 1,2（英文逗号分隔）"
+        return 1
     fi
     selectCustomInstallType=",${selectCustomInstallType},"
     readLastInstallationConfig
-    unInstallSubscribe
-    totalProgress=11
-    installTools 1 || return 1
-    initTLSDomain 2 || return 1
-    installTLS 3 || return 1
-    randomPathFunction 4
+    local subscriptionPort
+    subscriptionPort=$(readSubscribePort)
+    if [[ "${subscriptionPort}" != 8443 ]] && ! confirm "是否沿用订阅端口 ${subscriptionPort}（否则恢复 8443）？"; then
+        subscriptionPort=8443
+    fi
+    unInstallSubscribe || return 1
+    installTools || return 1
+    initTLSDomain || return 1
+    installTLS || return 1
+    randomPathFunction || return 1
 
     # 安装Xray
-    handleXray stop transaction || return 1
-    installXray 5 false || return 1
-    installXrayService 6 || return 1
-    initXrayConfig 7 || return 1
-    handleXray start transaction || return 1
-    installCronTLS 8
+    handleXray stop || return 1
+    installXray || return 1
+    installXrayService || return 1
+    initXrayConfig "${subscriptionPort}" || return 1
+    handleXray start || return 1
+    installCronTLS || return 1
     setupXHTTPSubscriptionAddresses || return 1
-    # 生成账号
-    showAccounts
-}
-
-# 定时任务检查
-cronFunction() {
-    if [[ "${cronName}" == "RenewTLS" ]]; then
-        renewalTLS
-        exit 0
-    fi
-}
-# 订阅文件名（由UUID决定，链接本身即凭证）
-subscriptionHash() {
-    jq -r '.inbounds[0].settings.clients[0].id' "${inboundConfig}" | md5sum | awk '{print $1}'
+    readXrayConfig || return 1
+    showSubscription "${subscriptionPort}"
 }
 
 # 查看订阅：每次都从配置重建
 showSubscription() {
-    if [[ -z "${configPath}" ]]; then
-        echoContent red " ---> 未安装"
-        exit 0
-    fi
-    subscribe || return 1
-    local subMd5
-    subMd5=$(subscriptionHash) || return 1
+    subscribe "$@" || return 1
+    printSubscription
+}
+
+printSubscription() {
     echoContent skyBlue "=============================================================="
     echoContent skyBlue "\nMihomo HTTPS 订阅"
     echoContent gray "本地文件：/etc/v2ray-agent/subscribe/http/s/clashMeta/${subMd5}"
@@ -1763,114 +1356,120 @@ unInstallSubscribe() {
     rm -rf /etc/v2ray-agent/subscribe
 }
 
-# 整合其他机器的订阅
-addSubscribeMenu() {
-    echoContent skyBlue "\n===================== 整合其他机器订阅 ======================="
-    if [[ -s "/etc/v2ray-agent/subscribe_remote/remoteSubscribeUrl" ]]; then
-        grep -v '^$' "/etc/v2ray-agent/subscribe_remote/remoteSubscribeUrl" | awk '{print NR""":"$0}'
-    else
-        echoContent green " ---> 还没有整合其他订阅"
+# 编辑候选列表；发布和校验均成功后才替换正式列表。
+addSubscribeMenu() (
+    local candidate action index url existing
+    local urls=()
+    if [[ -f ${remoteList} ]]; then
+        while IFS= read -r url || [[ -n ${url} ]]; do
+            url=${url%$'\r'}
+            [[ -n ${url} ]] || continue
+            urls+=("${url}")
+            printf '%d: %s\n' "${#urls[@]}" "${url}"
+        done <"${remoteList}" || return 1
     fi
-    echoContent yellow "1.添加"
-    echoContent yellow "2.移除"
-    echoContent red "=============================================================="
-    read -r -p "请选择:" addSubscribeStatus
-    if [[ "${addSubscribeStatus}" == "1" ]]; then
-        addOtherSubscribe
-    elif [[ "${addSubscribeStatus}" == "2" ]]; then
-        [[ -s "/etc/v2ray-agent/subscribe_remote/remoteSubscribeUrl" ]] || exit 0
-        read -r -p "请选择要删除的订阅编号[仅支持单个删除]:" delSubscribeIndex
-        if [[ -z "${delSubscribeIndex}" ]]; then
-            echoContent green " ---> 不可以为空"
-            exit 0
+    if (( ! ${#urls[@]} )); then echoContent yellow " ---> 尚未添加其他订阅"; fi
+    echoContent yellow "1.添加\n2.移除"
+    read -r -p "请选择 [回车取消]:" action || return 1
+    case ${action} in
+    1)
+        echoContent skyBlue "示例：https://example.com:$(readSubscribePort)/s/clashMeta/<md5>"
+        read -r -p "请输入远端订阅地址 [回车取消]:" url || return 1
+        [[ -n ${url} ]] || return 0
+        for existing in "${urls[@]}"; do
+            if [[ ${existing} == "${url}" ]]; then
+                echoContent yellow " ---> 此订阅已添加"
+                return 0
+            fi
+        done
+        urls+=("${url}")
+        ;;
+    2)
+        (( ${#urls[@]} )) || return 0
+        read -r -p "请选择要删除的订阅编号 [回车取消]:" index || return 1
+        [[ -n ${index} ]] || return 0
+        if [[ ! ${index} =~ ^[1-9][0-9]*$ ]] || (( index > ${#urls[@]} )); then
+            echoContent red " ---> 订阅编号无效"
+            return 1
         fi
-        sed -i "$((delSubscribeIndex))d" "/etc/v2ray-agent/subscribe_remote/remoteSubscribeUrl" >/dev/null 2>&1
-        echoContent green " ---> 其他机器订阅删除成功"
-        subscribe
-    fi
-}
-# 添加其他机器订阅
-addOtherSubscribe() {
-    echoContent skyBlue "示例：https://1.2.3.4:$(readSubscribePort)/s/clashMeta/abc123\n"
-    read -r -p "请输入远端订阅地址:" remoteUrl
-    if [[ -z "${remoteUrl}" ]]; then
-        echoContent red " ---> 不可为空"
-        addOtherSubscribe
-    else
-        mkdir -p /etc/v2ray-agent/subscribe_remote
-        if [[ -f "/etc/v2ray-agent/subscribe_remote/remoteSubscribeUrl" ]] && grep -qF "${remoteUrl}" /etc/v2ray-agent/subscribe_remote/remoteSubscribeUrl; then
-            echoContent red " ---> 此订阅已添加"
-            exit 0
-        fi
-        echo "${remoteUrl}" >>/etc/v2ray-agent/subscribe_remote/remoteSubscribeUrl
-        subscribe
-    fi
-}
+        unset 'urls[index-1]'
+        ;;
+    '') return 0 ;;
+    *) echoContent red " ---> 选择无效"; return 1 ;;
+    esac
+    mkdir -p "${remoteList%/*}" || return 1
+    candidate=$(mktemp "${remoteList}.XXXXXX") || return 1
+    trap 'rm -f "${candidate}"' EXIT
+    if (( ${#urls[@]} )); then printf '%s\n' "${urls[@]}" >"${candidate}" || return 1; fi
+    subscribe '' "${candidate}" || return 1
+    echoContent green " ---> 远端订阅列表已更新"
+)
 
 # 修改订阅服务监听端口（复用服务定义作为唯一持久化来源）
 changeSubscribePort() {
-    if [[ -z "${configPath}" ]]; then
-        echoContent red " ---> 未安装"
-        return 1
-    fi
     local currentPort newPort
     currentPort=$(readSubscribePort)
     echoContent skyBlue "\n===================== 修改订阅端口 ======================="
     echoContent yellow "当前端口：${currentPort}"
-    read -r -p "请输入新端口[1-65535，回车取消]:" newPort
+    read -r -p "请输入新端口 [1-65535，回车取消]:" newPort || return 1
     if [[ -z "${newPort}" ]]; then
         echoContent green " ---> 已取消"
         return 0
     fi
-    if ! isNumber "${newPort}"; then
-        echoContent red " ---> 端口必须为数字"
-        return 1
-    fi
-    newPort=$((10#${newPort}))
-    if (( newPort < 1 || newPort > 65535 )); then
+    if [[ ! ${newPort} =~ ^[0-9]{1,5}$ ]]; then
         echoContent red " ---> 端口范围应为 1-65535"
         return 1
     fi
+    newPort=$((10#${newPort}))
     if (( newPort == currentPort )); then
         echoContent green " ---> 端口未变化"
         return 0
     fi
-    readInstallProtocolType
     if [[ "${newPort}" == "${xrayVLESSXHTTPTLSPort}" ]]; then
         echoContent red " ---> 该端口与 Xray 端口 ${xrayVLESSXHTTPTLSPort} 冲突"
         return 1
     fi
-    checkPort "${newPort}" transaction || return 1
-    if ! installSubscriptionHTTPService "${newPort}" || ! handleSubscriptionHTTPS restart; then
-        echoContent red " ---> 订阅服务启动失败，回滚端口至 ${currentPort}"
-        installSubscriptionHTTPService "${currentPort}" >/dev/null 2>&1
-        handleSubscriptionHTTPS restart
+    checkPort "${newPort}" || return 1
+    if [[ ! -s /etc/v2ray-agent/subscribe/http/s/clashMeta/${subMd5} ]]; then
+        # 首次发布没有可供旧端口校验的文件。拉取失败时不要触碰服务。
+        showSubscription "${newPort}" && return 0
+        if [[ $(readSubscribePort) != "${currentPort}" ]]; then
+            installSubscriptionHTTPService "${currentPort}" && handleSubscriptionHTTPS restart ||
+                echoContent red " ---> 原端口 ${currentPort} 恢复失败，请检查订阅服务"
+        fi
+        return 1
+    fi
+    if ! activateSubscription "${newPort}"; then
+        if activateSubscription "${currentPort}"; then
+            echoContent yellow " ---> 已恢复订阅端口 ${currentPort}"
+        else
+            echoContent red " ---> 原端口 ${currentPort} 恢复失败，请检查订阅服务"
+        fi
         return 1
     fi
     echoContent green " ---> 订阅端口已修改为 ${newPort}"
-    echoContent yellow " ---> 请通过[2.订阅 → 2.1查看订阅]获取新的订阅链接"
-    return 0
+    printSubscription
 }
 
 # 订阅二级菜单
 subscribeMenu() {
+    if [[ -z ${configPath} ]]; then
+        echoContent red " ---> 未安装 Xray"
+        return 1
+    fi
     echoContent red "\n=============================================================="
     echoContent yellow "2.订阅"
     echoContent yellow "2.1查看订阅"
     echoContent yellow "2.2添加其他订阅"
     echoContent yellow "2.3修改端口（当前端口：$(readSubscribePort)）"
     echoContent red "=============================================================="
-    read -r -p "请选择:" selectSubscribeType
+    read -r -p "请选择 [回车取消]:" selectSubscribeType || return 1
     case ${selectSubscribeType} in
-    2.1)
-        showSubscription
-        ;;
-    2.2)
-        addSubscribeMenu
-        ;;
-    2.3)
-        changeSubscribePort
-        ;;
+    2.1) showSubscription ;;
+    2.2) addSubscribeMenu ;;
+    2.3) changeSubscribePort ;;
+    '') return 0 ;;
+    *) echoContent red " ---> 选择无效"; return 1 ;;
     esac
 }
 
@@ -1878,44 +1477,39 @@ subscribeMenu() {
 subscribe() (
     umask 022
     local publishedDir=/etc/v2ray-agent/subscribe
-    local subscribePublishPath publishBackup status subMd5 vlessFile clashFile
-    subscribePublishPath=$(mktemp -d "${publishedDir}.new.XXXXXX") || return 1
-    publishBackup="${subscribePublishPath}.previous"
-    # 只有交换未完成（备份还在）且退出码非 0 才回滚，否则会把本次成功的发布覆盖回旧版。
-    trap '
-    status=$?
-    if [[ ${status} -ne 0 && -d "${publishBackup}" ]]; then
-        rm -rf "${publishedDir}"
-        mv -f "${publishBackup}" "${publishedDir}" || status=1
-    fi
-    rm -rf "${subscribePublishPath}" "${publishBackup}"
-    exit "${status}"
-    ' EXIT
-    mkdir -p "${subscribePublishPath}/"{default,http/s/clashMeta} || return 1
-    if [[ "${coreInstallType}" != "1" ]]; then
+    local port=${1:-$(readSubscribePort)} list=${2:-${remoteList}}
+    local subscribePublishPath publishBackup status vlessFile clashFile
+    if [[ ${coreInstallType} != 1 || -z ${subMd5} ]]; then
         echoContent red " ---> 当前未安装可生成订阅的 Xray 服务"
         return 1
     fi
-    showAccounts >/dev/null || return 1
-    subMd5=$(subscriptionHash) || return 1
+    subscribePublishPath=$(mktemp -d "${publishedDir}.new.XXXXXX") || return 1
+    publishBackup="${subscribePublishPath}.previous"
+    trap '
+        status=$?
+        if [[ ${status} -ne 0 && -d "${publishBackup}" ]]; then
+            if rm -rf "${publishedDir}" && mv "${publishBackup}" "${publishedDir}"; then
+                handleSubscriptionHTTPS restart || echoContent red " ---> 旧订阅目录已恢复，服务重启失败"
+            else
+                echoContent red " ---> 恢复失败，备份保留在 ${publishBackup}"
+            fi
+        elif [[ ${status} -eq 0 ]]; then
+            rm -rf "${publishBackup}"
+        fi
+        rm -rf "${subscribePublishPath}"
+        exit "${status}"
+    ' EXIT
+    mkdir -p "${subscribePublishPath}/"{default,http/s/clashMeta} || return 1
     vlessFile="${subscribePublishPath}/default/${subMd5}"
     clashFile="${subscribePublishPath}/http/s/clashMeta/${subMd5}"
-    # 每次查看订阅都重建远端缓存：跳过会让整合进来的节点从订阅里消失
-    if [[ -s "/etc/v2ray-agent/subscribe_remote/remoteSubscribeUrl" ]]; then
-        updateRemoteSubscribe "${subscribePublishPath}" || return 1
-    fi
-    cat /etc/v2ray-agent/subscribe_local/default/* >"${vlessFile}" || return 1
-    if [[ -s "${subscribePublishPath}/.remote/default" ]]; then
-        cat "${subscribePublishPath}/.remote/default" >>"${vlessFile}" || return 1
+    printf 'proxies:\n' >"${clashFile}" || return 1
+    writeLocalNodes "${vlessFile}" "${clashFile}" || return 1
+    if [[ -s ${list} ]]; then
+        updateRemoteSubscribe "${list}" "${vlessFile}" "${clashFile}" || return 1
     fi
     base64 -w 0 "${vlessFile}" >"${vlessFile}.b64" || return 1
     mv -f "${vlessFile}.b64" "${vlessFile}" || return 1
-    cat /etc/v2ray-agent/subscribe_local/clashMeta/* >"${clashFile}" || return 1
-    sed -i '1i\proxies:' "${clashFile}" || return 1
-    if [[ -s "${subscribePublishPath}/.remote/clashMeta" ]]; then
-        cat "${subscribePublishPath}/.remote/clashMeta" >>"${clashFile}" || return 1
-    fi
-    cat >>"${clashFile}" <<'EOF'
+    cat >>"${clashFile}" <<'EOF' || return 1
 mode: rule
 geox-url:
   geosite: "https://testingcf.jsdelivr.net/gh/MetaCubeX/meta-rules-dat@release/geosite.dat"
@@ -1977,100 +1571,84 @@ rules:
   - GEOIP,CN,DIRECT,no-resolve
   - MATCH,海外
 EOF
-    rm -rf "${subscribePublishPath}/.remote" || return 1
+    chmod 700 "${subscribePublishPath}/default" || return 1
     chmod 755 "${subscribePublishPath}" || return 1
-    chmod 700 "${subscribePublishPath}/default" \
-        /etc/v2ray-agent/subscribe_local /etc/v2ray-agent/subscribe_local/default /etc/v2ray-agent/subscribe_local/clashMeta || return 1
-    if [[ -d "${publishedDir}" ]]; then
-        mv -f "${publishedDir}" "${publishBackup}" || return 1
+    if [[ -d ${publishedDir} ]]; then
+        mv "${publishedDir}" "${publishBackup}" || return 1
     fi
-    mv -f "${subscribePublishPath}" "${publishedDir}" || return 1
-    installSubscriptionHTTPService || echoContent red " ---> HTTPS订阅服务安装失败，订阅文件已生成"
-    handleSubscriptionHTTPS restart || echoContent red " ---> HTTPS订阅服务未启动，请检查$(readSubscribePort)端口"
+    mv "${subscribePublishPath}" "${publishedDir}" || return 1
+    activateSubscription "${port}" || return 1
+    if [[ ${list} != "${remoteList}" ]]; then
+        mv -f "${list}" "${remoteList}" || return 1
+    fi
 )
 
-# 更新远程订阅：任一远端拉取失败即返回错误，由 subscribe 中止发布
 updateRemoteSubscribe() {
-    local publishPath=$1
-    local remoteCache="${publishPath}/.remote"
-    mkdir -p "${remoteCache}" || return 1
-    while read -r remoteUrl; do
-        local remoteContent clashMetaProxies default
-        if ! remoteContent=$(curl -fsSL "${remoteUrl}"); then
-            echoContent red " ---> 远端订阅拉取失败: ${remoteUrl}"
+    local url content nodes index=0
+    while IFS= read -r url || [[ -n ${url} ]]; do
+        url=${url%$'\r'}
+        [[ -n ${url} ]] || continue
+        ((++index))
+        if [[ ! ${url} =~ ^https?://[^[:space:]]+/s/(clashMeta|default)/[^[:space:]]+$ ]]; then
+            echoContent red " ---> 第 ${index} 个远端订阅地址无效"
             return 1
         fi
-
-        if [[ "${remoteUrl}" == */s/clashMeta/* ]]; then
-            clashMetaProxies=$(printf '%s\n' "${remoteContent}" | awk '
+        content=$(curl -fsL -- "${url}") || {
+            echoContent red " ---> 第 ${index} 个远端订阅拉取失败"
+            return 1
+        }
+        if [[ ${url} == */s/clashMeta/* ]]; then
+            nodes=$(awk '
                 /^proxies:[[:space:]]*$/ { inProxies=1; next }
                 inProxies && /^[^[:space:]]/ { exit }
                 inProxies { print }
-            ')
-            if [[ -n "${clashMetaProxies}" ]]; then
-                printf '%s\n' "${clashMetaProxies}" >>"${remoteCache}/clashMeta" || return 1
-                echoContent green " ---> clashMeta订阅 ${remoteUrl} 更新成功"
-            else
-                echoContent red " ---> clashMeta订阅 ${remoteUrl} 无可用节点"
-                return 1
+            ' <<<"${content}")
+            if grep -qE '^[[:space:]]+-[[:space:]]+' <<<"${nodes}"; then
+                printf '%s\n' "${nodes}" >>"$3" || return 1
+                continue
             fi
-        elif [[ "${remoteUrl}" == */s/default/* ]]; then
-            default=$(printf '%s\n' "${remoteContent}" | base64 -d 2>/dev/null)
-            if printf '%s\n' "${default}" | grep -qF "vless://"; then
-                printf '%s\n' "${default}" >>"${remoteCache}/default" || return 1
-                echoContent green " ---> VLESS订阅 ${remoteUrl} 更新成功"
-            else
-                echoContent red " ---> VLESS订阅 ${remoteUrl} 无可用节点"
-                return 1
-            fi
-        else
-            echoContent red " ---> 订阅 ${remoteUrl} 路径不受支持"
-            return 1
+        elif nodes=$(base64 -d <<<"${content}" 2>/dev/null) && grep -q '^vless://' <<<"${nodes}"; then
+            printf '%s\n' "${nodes}" >>"$2" || return 1
+            continue
         fi
-    done < <(grep -v '^$' <"/etc/v2ray-agent/subscribe_remote/remoteSubscribeUrl")
+        echoContent red " ---> 第 ${index} 个远端订阅无可用节点"
+        return 1
+    done <"$1"
 }
+
 initXrayXHTTPTLSPort() {
+    local reserved=$1 attempts
     xHTTPTLSPort=
-    if [[ -n "${xrayVLESSXHTTPTLSPort}" && -z "${lastInstallationConfig}" ]]; then
-        read -r -p "读取到上次安装记录，是否使用上次安装时的端口？[y/n]:" historyXHTTPTLSPortStatus
-        echo
-        [[ "${historyXHTTPTLSPortStatus}" == "y" ]] && xHTTPTLSPort=${xrayVLESSXHTTPTLSPort}
-    elif [[ -n "${xrayVLESSXHTTPTLSPort}" && -n "${lastInstallationConfig}" ]]; then
+    if usePrevious 'XHTTP 端口' "${xrayVLESSXHTTPTLSPort}"; then
         xHTTPTLSPort=${xrayVLESSXHTTPTLSPort}
     fi
-    if [[ -z "${xHTTPTLSPort}" ]]; then
-        read -r -p "请输入XHTTP TLS公网端口[回车随机10000-30000]:" xHTTPTLSPort
-    fi
-    if [[ -z "${xHTTPTLSPort}" ]]; then
-        local attempts=0
-        local randomPortFound=false
-        while ((attempts < 20)); do
-            xHTTPTLSPort=$((RANDOM % 20001 + 10000))
-            if checkPort "${xHTTPTLSPort}" transaction; then
-                randomPortFound=true
-                break
-            fi
-            attempts=$((attempts + 1))
-            xHTTPTLSPort=
-        done
-        if [[ "${randomPortFound}" != true ]]; then
-            echoContent red " ---> 随机XHTTP TLS端口均已被占用"
+    while :; do
+        if [[ -z ${xHTTPTLSPort} ]]; then
+            read -r -p "请输入 XHTTP TLS 公网端口 [回车随机 10000-30000]:" xHTTPTLSPort || return 1
+        fi
+        if [[ -z ${xHTTPTLSPort} ]]; then
+            for ((attempts=0; attempts<20; attempts++)); do
+                xHTTPTLSPort=$((RANDOM % 20001 + 10000))
+                [[ ${xHTTPTLSPort} != "${reserved}" ]] && checkPort "${xHTTPTLSPort}" "${selectCustomInstallType}" && break 2
+            done
+            echoContent red " ---> 未找到可用的随机端口"
             return 1
         fi
-    fi
-    if ! isNumber "${xHTTPTLSPort}"; then
-        echoContent red " ---> XHTTP TLS端口输入错误"
-        return 1
-    fi
-    xHTTPTLSPort=$((10#${xHTTPTLSPort}))
-    checkPort "${xHTTPTLSPort}" transaction || return 1
-    if [[ ${selectCustomInstallType} == *,2,* ]]; then allowPort "${xHTTPTLSPort}"; fi
-    if [[ ${selectCustomInstallType} == *,1,* ]]; then allowPort "${xHTTPTLSPort}" udp; fi
+        if [[ ${xHTTPTLSPort} =~ ^[0-9]{1,5}$ ]] && (( 10#${xHTTPTLSPort} == reserved )); then
+            echoContent red " ---> ${reserved} 已预留给 HTTPS 订阅，请更换端口"
+        elif checkPort "${xHTTPTLSPort}" "${selectCustomInstallType}"; then
+            xHTTPTLSPort=$((10#${xHTTPTLSPort}))
+            break
+        fi
+        xHTTPTLSPort=
+    done
+    if [[ ${selectCustomInstallType} == *,2,* ]]; then allowPort "${xHTTPTLSPort}" || return 1; fi
+    if [[ ${selectCustomInstallType} == *,1,* ]]; then allowPort "${xHTTPTLSPort}" udp || return 1; fi
     echoContent yellow "\n ---> XHTTP端口: ${xHTTPTLSPort}"
 }
 # 更新脚本
 updateXHTTPAgent() {
-    echoContent skyBlue "\n进度 $1/${totalProgress} : 更新xhttp-agent脚本"
+    echoContent skyBlue "\n更新 xhttp-agent 脚本"
     local scriptTemp
     scriptTemp=$(mktemp /etc/v2ray-agent/.install.XXXXXX) || return 1
     if ! wget -q -O "${scriptTemp}" "https://raw.githubusercontent.com/qihang518887/xhttp-agent/main/install.sh" ||
@@ -2089,17 +1667,15 @@ updateXHTTPAgent() {
     echoContent yellow "如更新不成功，请手动执行下面命令\n"
     echoContent skyBlue "wget -O /root/install.sh https://raw.githubusercontent.com/qihang518887/xhttp-agent/main/install.sh && chmod 700 /root/install.sh && sh /root/install.sh"
     echo
-    exit 0
 }
 
 menu() {
-    cd "$HOME" || exit
+    cd "$HOME" || return 1
     echoContent red "\n=============================================================="
     echoContent green "作者：qihang518887"
     echoContent green "Github：https://github.com/qihang518887/xhttp-agent"
     echoContent green "描述：Xray VLESS + XHTTP + TLS\c"
     showInstallStatus
-    checkWgetShowProgress
     echoContent red "\n=============================================================="
     echoContent yellow "1.安装"
     echoContent yellow "2.订阅"
@@ -2108,30 +1684,23 @@ menu() {
     echoContent yellow "5.更新脚本"
     echoContent yellow "6.卸载脚本"
     echoContent red "=============================================================="
-    mkdirTools
-    aliasInstall
-    read -r -p "请选择:" selectInstallType
+    mkdirTools || return 1
+    aliasInstall || return 1
+    read -r -p "请选择 [回车取消]:" selectInstallType || return 1
     case ${selectInstallType} in
-    1)
-        customXrayInstall
-        ;;
-    2)
-        subscribeMenu
-        ;;
-    3)
-        renewalTLS 1
-        ;;
-    4)
-        xrayVersionManageMenu 1
-        ;;
-    5)
-        updateXHTTPAgent 1
-        ;;
-    6)
-        unInstall 1
-        ;;
+    1) customXrayInstall ;;
+    2) subscribeMenu ;;
+    3) renewalTLS ;;
+    4) xrayVersionManageMenu ;;
+    5) updateXHTTPAgent ;;
+    6) unInstall ;;
+    '') return 0 ;;
+    *) echoContent red " ---> 选择无效"; return 1 ;;
     esac
 }
 
-cronFunction
-menu
+if [[ "${cronName}" == RenewTLS ]]; then
+    renewalTLS
+else
+    menu
+fi

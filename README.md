@@ -16,7 +16,7 @@ wget -O install.sh https://raw.githubusercontent.com/qihang518887/xhttp-agent/ma
 curl -L -o install.sh https://raw.githubusercontent.com/qihang518887/xhttp-agent/main/install.sh && sh install.sh
 ```
 
-安装时选择 `1.任意组合安装`，再选择 H3 直连、CDN，或同时安装两者。
+安装时选择 `1.安装`，再输入 `1`（H3 直连）、`2`（CDN）或 `1,2`（同时安装）。确认提示中输入 `y` 或 `Y` 表示同意，回车采用提示中的默认值。安装后运行 `xasma` 重新打开菜单。
 
 ## 特色
 
@@ -33,8 +33,10 @@ curl -L -o install.sh https://raw.githubusercontent.com/qihang518887/xhttp-agent
 
 ### 管理功能
 
-- 支持账号管理；生成本地 VLESS 订阅，并通过 OpenSSL HTTPS 在 `8443` 端口提供 Mihomo YAML 订阅。
-- 支持证书续期、Xray core 管理和脚本更新。
+- 安装完成后自动发布 Mihomo 订阅，本机 HTTPS 校验通过后显示链接。菜单 `2.1` 可重新生成并查看，`2.3` 可修改端口。
+- 重装会移除旧发布内容，重新生成订阅。若原订阅端口不是 `8443`，可选择沿用，回车恢复 `8443`。已添加的远端地址仍参与合并。
+- `2.2` 可添加或移除远端订阅。每次发布会重新拉取列表中的节点；远端不可用时不会发布残缺配置，列表变更也不会写入。
+- `3` 检查证书，脚本只为托管证书续期。`4` 管理核心和日志，升级或回退前会用候选核心检查原配置。`5` 更新脚本后重新运行 `xasma`，不需要重装。
 
 ## 注意事项
 
@@ -44,7 +46,7 @@ curl -L -o install.sh https://raw.githubusercontent.com/qihang518887/xhttp-agent
 - 优选地址只用于连接 CDN 边缘；SNI 和 Host 始终使用证书域名。
 - VLESS + XHTTP 节点需要启用 TLS。若订阅转换后显示 `tls: false`，需检查转换器生成的客户端配置。
 - 请先下载到文件，再用 `sh install.sh` 运行；不要把下载内容直接 pipe 给 `sh`。Alpine 上脚本会处理 Bash 启动。
-- Mihomo HTTPS 订阅使用 `8443/tcp`，除系统防火墙外，还需在云厂商安全组放行该端口。
+- Mihomo HTTPS 订阅默认使用 `8443/tcp`，不要与 CDN 回源共用同一 TCP 端口。还需在云厂商安全组放行实际订阅端口。
 - HTTPS 订阅链接使用原版同类的每用户哈希路径作为访问凭证，请妥善保管；任何获得链接的人都能下载对应 YAML。
 
 ## 致谢
