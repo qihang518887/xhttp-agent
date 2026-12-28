@@ -169,32 +169,26 @@ buildXrayXHTTPConfig() {
       ]}'
 }
 
-buildVLESSXHTTPTLSURI() {
-    local address=$1 port=$2 uuidValue=$3 domainName=$4 pathValue=$5 modeValue=$6 name=$7 alpn=${8:-h2}
-    printf 'vless://%s@%s:%s?encryption=none&security=tls&type=xhttp&sni=%s&host=%s&fp=chrome&alpn=%s&path=%%2F%s&mode=%s#%s\n' \
-        "${uuidValue}" "${address}" "${port}" "${domainName}" "${domainName}" "${alpn}" "${pathValue#\/}" "${modeValue}" "${name}"
-}
-
 buildMihomoXHTTPTLSNode() {
-    local address=$1 port=$2 uuidValue=$3 domainName=$4 pathValue=$5 modeValue=$6 name=$7 alpn=${8:-h2}
-    pathValue="/${pathValue#\/}"
+    local address=$1 name=$2 alpn=$3 mode=packet-up
+    [[ ${alpn} == h3 ]] && mode=auto
     cat <<EOF
   - name: "${name}"
     type: vless
     server: ${address}
-    port: ${port}
-    uuid: ${uuidValue}
+    port: ${xrayVLESSXHTTPTLSPort}
+    uuid: ${currentUUID}
     udp: true
     tls: true
     network: xhttp
     packet-encoding: xudp
     client-fingerprint: chrome
     alpn: [${alpn}]
-    servername: ${domainName}
+    servername: ${currentHost}
     xhttp-opts:
-      path: ${pathValue}
-      host: ${domainName}
-      mode: ${modeValue}
+      path: /${currentPath#/}xHTTP
+      host: ${currentHost}
+      mode: ${mode}
 EOF
 }
 
@@ -1116,15 +1110,6 @@ EOF
     buildXrayXHTTPConfig "${xHTTPTLSPort}" "${domain}" "${customPath}" "${uuid}" "${selectCustomInstallType}" "${xhttpH3Up}" >"${inboundConfig}" || return 1
 }
 
-# 两种格式共用节点参数，直接追加到本次发布的临时文件。
-appendNode() {
-    local mode=packet-up
-    [[ $3 == h3 ]] && mode=auto
-    local args=("$1" "${xrayVLESSXHTTPTLSPort}" "${currentUUID}" "${currentHost}" "${currentPath}xHTTP" "${mode}" "$2" "$3")
-    buildVLESSXHTTPTLSURI "${args[@]}" >>"$4" || return 1
-    buildMihomoXHTTPTLSNode "${args[@]}" >>"$5"
-}
-
 readSetting() {
     local value=
     [[ ! -s "$1" ]] || IFS= read -r value <"$1"
@@ -1138,15 +1123,15 @@ writeLocalNodes() {
     if [[ ${currentInstallProtocolType} == *,2,* ]]; then
         cdn=$(readSetting /etc/v2ray-agent/cdn)
         cdn=${cdn:-${currentHost}}
-        appendNode "${cdn}" "${tag}_cdn1" h2 "$@" || return 1
-        appendNode "${cdn}" "${tag}_cdn1_h3" h3 "$@" || return 1
+        buildMihomoXHTTPTLSNode "${cdn}" "${tag}_cdn1" h2 || return 1
+        buildMihomoXHTTPTLSNode "${cdn}" "${tag}_cdn1_h3" h3 || return 1
         tag+=_h3
     fi
     if [[ ${currentInstallProtocolType} == *,1,* ]]; then
         direct=$(readSetting /etc/v2ray-agent/xhttp-direct-address)
         [[ -n "${direct}" ]] || direct=$(getPublicIP)
-        [[ -n "${direct}" ]] || { echoContent red " ---> 无法获取 H3 直连地址"; return 1; }
-        appendNode "${direct}" "${tag}" h3 "$@" || return 1
+        [[ -n "${direct}" ]] || { echoContent red " ---> 无法获取 H3 直连地址" >&2; return 1; }
+        buildMihomoXHTTPTLSNode "${direct}" "${tag}" h3 || return 1
     fi
 }
 unInstall() {
@@ -1376,6 +1361,10 @@ addSubscribeMenu() (
         echoContent skyBlue "示例：https://example.com:$(readSubscribePort)/s/clashMeta/<md5>"
         read -r -p "请输入远端订阅地址 [回车取消]:" url || return 1
         [[ -n ${url} ]] || return 0
+        if [[ ${url} == */s/default/* ]]; then
+            echoContent red " ---> 请使用 Mihomo 订阅地址（/s/clashMeta/）"
+            return 1
+        fi
         for existing in "${urls[@]}"; do
             if [[ ${existing} == "${url}" ]]; then
                 echoContent yellow " ---> 此订阅已添加"
@@ -1478,7 +1467,7 @@ subscribe() (
     umask 022
     local publishedDir=/etc/v2ray-agent/subscribe
     local port=${1:-$(readSubscribePort)} list=${2:-${remoteList}}
-    local subscribePublishPath publishBackup status vlessFile clashFile
+    local subscribePublishPath publishBackup status clashFile
     if [[ ${coreInstallType} != 1 || -z ${subMd5} ]]; then
         echoContent red " ---> 当前未安装可生成订阅的 Xray 服务"
         return 1
@@ -1499,16 +1488,13 @@ subscribe() (
         rm -rf "${subscribePublishPath}"
         exit "${status}"
     ' EXIT
-    mkdir -p "${subscribePublishPath}/"{default,http/s/clashMeta} || return 1
-    vlessFile="${subscribePublishPath}/default/${subMd5}"
+    mkdir -p "${subscribePublishPath}/http/s/clashMeta" || return 1
     clashFile="${subscribePublishPath}/http/s/clashMeta/${subMd5}"
     printf 'proxies:\n' >"${clashFile}" || return 1
-    writeLocalNodes "${vlessFile}" "${clashFile}" || return 1
+    writeLocalNodes >>"${clashFile}" || return 1
     if [[ -s ${list} ]]; then
-        updateRemoteSubscribe "${list}" "${vlessFile}" "${clashFile}" || return 1
+        updateRemoteSubscribe "${list}" "${clashFile}" || return 1
     fi
-    base64 -w 0 "${vlessFile}" >"${vlessFile}.b64" || return 1
-    mv -f "${vlessFile}.b64" "${vlessFile}" || return 1
     cat >>"${clashFile}" <<'EOF' || return 1
 mode: rule
 geox-url:
@@ -1571,7 +1557,6 @@ rules:
   - GEOIP,CN,DIRECT,no-resolve
   - MATCH,海外
 EOF
-    chmod 700 "${subscribePublishPath}/default" || return 1
     chmod 755 "${subscribePublishPath}" || return 1
     if [[ -d ${publishedDir} ]]; then
         mv "${publishedDir}" "${publishBackup}" || return 1
@@ -1589,7 +1574,11 @@ updateRemoteSubscribe() {
         url=${url%$'\r'}
         [[ -n ${url} ]] || continue
         ((++index))
-        if [[ ! ${url} =~ ^https?://[^[:space:]]+/s/(clashMeta|default)/[^[:space:]]+$ ]]; then
+        if [[ ${url} == */s/default/* ]]; then
+            echoContent yellow " ---> 第 ${index} 个地址为旧格式，已跳过，可在 2.2 移除"
+            continue
+        fi
+        if [[ ! ${url} =~ ^https?://[^[:space:]]+/s/clashMeta/[^[:space:]]+$ ]]; then
             echoContent red " ---> 第 ${index} 个远端订阅地址无效"
             return 1
         fi
@@ -1597,22 +1586,16 @@ updateRemoteSubscribe() {
             echoContent red " ---> 第 ${index} 个远端订阅拉取失败"
             return 1
         }
-        if [[ ${url} == */s/clashMeta/* ]]; then
-            nodes=$(awk '
-                /^proxies:[[:space:]]*$/ { inProxies=1; next }
-                inProxies && /^[^[:space:]]/ { exit }
-                inProxies { print }
-            ' <<<"${content}")
-            if grep -qE '^[[:space:]]+-[[:space:]]+' <<<"${nodes}"; then
-                printf '%s\n' "${nodes}" >>"$3" || return 1
-                continue
-            fi
-        elif nodes=$(base64 -d <<<"${content}" 2>/dev/null) && grep -q '^vless://' <<<"${nodes}"; then
-            printf '%s\n' "${nodes}" >>"$2" || return 1
-            continue
+        nodes=$(awk '
+            /^proxies:[[:space:]]*$/ { inProxies=1; next }
+            inProxies && /^[^[:space:]]/ { exit }
+            inProxies { print }
+        ' <<<"${content}") || return 1
+        if ! grep -qE '^[[:space:]]+-[[:space:]]+' <<<"${nodes}"; then
+            echoContent red " ---> 第 ${index} 个远端订阅无可用节点"
+            return 1
         fi
-        echoContent red " ---> 第 ${index} 个远端订阅无可用节点"
-        return 1
+        printf '%s\n' "${nodes}" >>"$2" || return 1
     done <"$1"
 }
 
