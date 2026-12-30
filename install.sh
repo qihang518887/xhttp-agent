@@ -1406,7 +1406,7 @@ addSubscribeMenu() (
     if [[ ${action} == 2 ]]; then
         mv -f "${candidate}" "${remoteList}" || return 1
         subscribe || {
-            echoContent yellow " ---> 地址已移除，但订阅未更新。可继续移除失效地址，或用 2.4 重试。"
+            echoContent yellow " ---> 地址已移除，但订阅未更新。可继续移除失效地址，或选择「订阅 → 更新订阅」重试。"
             return 1
         }
     else
@@ -1468,18 +1468,18 @@ subscribeMenu() {
         return 1
     fi
     echoContent red "\n=============================================================="
-    echoContent yellow "2.订阅"
-    echoContent yellow "2.1查看订阅"
-    echoContent yellow "2.2管理远端订阅"
-    echoContent yellow "2.3修改端口（当前端口：$(readSubscribePort)）"
-    echoContent yellow "2.4更新订阅"
+    echoContent yellow "订阅"
+    echoContent yellow "1.查看订阅"
+    echoContent yellow "2.管理远端订阅"
+    echoContent yellow "3.修改端口（当前端口：$(readSubscribePort)）"
+    echoContent yellow "4.更新订阅"
     echoContent red "=============================================================="
     read -r -p "请选择 [回车取消]:" selectSubscribeType || return 1
     case ${selectSubscribeType} in
-    2.1) showSubscription ;;
-    2.2) addSubscribeMenu ;;
-    2.3) changeSubscribePort ;;
-    2.4) updateSubscription ;;
+    1) showSubscription ;;
+    2) addSubscribeMenu ;;
+    3) changeSubscribePort ;;
+    4) updateSubscription ;;
     '') return 0 ;;
     *) echoContent red " ---> 选择无效"; return 1 ;;
     esac
@@ -1611,7 +1611,7 @@ updateRemoteSubscribe() {
         [[ -n ${url} ]] || continue
         ((++index))
         if [[ ${url} == */s/default/* ]]; then
-            echoContent yellow " ---> 第 ${index} 个地址为旧格式，已跳过，可在 2.2 移除"
+            echoContent yellow " ---> 第 ${index} 个地址为旧格式，已跳过，可在「订阅 → 管理远端订阅」移除"
             continue
         fi
         if [[ ! ${url} =~ ^https?://[^[:space:]]+/s/clashMeta/[^[:space:]]+$ ]]; then
