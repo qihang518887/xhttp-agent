@@ -591,7 +591,7 @@ switchSSLType() {
 
 # 安装SSL证书
 acmeInstallSSL() {
-    local -a sslOptions=(-d "${acmeDomain}" -k ec-256 --server "${sslType}")
+    local -a sslOptions=(-d "${acmeDomain}" --server "${sslType}")
     [[ -z ${sslEmail} ]] || sslOptions+=(--accountemail "${sslEmail}")
     if [[ -n ${dnsAPIType} ]]; then
         sslOptions+=(--dns "${dnsAPIType}")
